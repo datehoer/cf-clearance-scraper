@@ -5,6 +5,8 @@
   "scripts": {
     "start": "node src/index.js",
     "test": "node --experimental-vm-modules ./node_modules/.bin/jest --detectOpenHandles --verbose --testPathIgnorePatterns=tests/endpoints.test.js",
+    "test:integration": "RUN_REDIS_INTEGRATION=true REDIS_HOST=127.0.0.1 REDIS_PORT=16379 REDIS_DB=15 node --experimental-vm-modules ./node_modules/.bin/jest tests/distributedQueue.integration.test.js tests/multiReplica.integration.test.js --runInBand --detectOpenHandles",
+    "test:load": "node scripts/loadTest.js",
     "test:e2e": "RUN_E2E=true node --experimental-vm-modules ./node_modules/.bin/jest --detectOpenHandles --verbose tests/endpoints.test.js --runInBand"
   },
   "jest": {
@@ -33,9 +35,11 @@
     "ajv": "^8.20.0",
     "ajv-formats": "^3.0.1",
     "body-parser": "^2.3.0",
+    "bullmq": "^5.79.3",
     "cors": "^2.8.6",
     "dotenv": "^16.6.1",
     "express": "^5.2.1",
+    "ioredis": "^5.11.1",
     "patchright": "^1.64.1"
   },
   "devDependencies": {

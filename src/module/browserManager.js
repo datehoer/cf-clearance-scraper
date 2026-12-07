@@ -7,7 +7,7 @@ function createBrowserManager({
     launchOptions,
     retryDelayMs,
     startTimeoutMs = 30000,
-    maxStartAttempts,
+    maxStartAttempts = 3,
     logger,
     metrics,
     onFatal,

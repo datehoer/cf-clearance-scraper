@@ -8,6 +8,26 @@ const { loadConfig } = require('../src/config')
 const { createLogger } = require('../src/module/logger')
 const { createMetrics } = require('../src/module/metrics')
 
+const notReady = () => Object.assign(new Error('Browser is not ready'), {
+    code: 'BROWSER_NOT_READY',
+    statusCode: 503,
+    retryable: true,
+})
+
+function readinessStubs() {
+    return {
+        producer: {
+            submit: async () => { throw notReady() },
+        },
+        health: {
+            isStarted: () => false,
+            isReady: () => false,
+            isLive: () => true,
+            snapshot: () => ({ live: true, started: false, ready: false }),
+        },
+    }
+}
+
 test('proxy trust cannot admit arbitrary IPv4 clients through a short mapped IPv6 subnet', () => {
     // GHSA-jqcg-44mw-7w3h: this subnet previously trusted every IPv4 address.
     const unsafeSubnet = proxyaddr.compile(['::ffff:10.0.0.0/8'])
@@ -50,13 +70,10 @@ function testApp() {
             CLIENT_KEY: 'security-regression-key',
             TRUST_PROXY_HOPS: '0',
         }),
-        browserManager: {
-            isReady: () => false,
-            getBrowser: jest.fn(),
-        },
+        ...readinessStubs(),
         logger: createLogger({ writer: () => {} }),
         metrics: createMetrics(),
-    }).app
+    })
 }
 
 test('an adversarial form is rejected while the service stays live', async () => {

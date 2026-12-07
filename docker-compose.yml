@@ -1,10 +1,24 @@
 services:
+  # Optional Redis for the distributed (BullMQ) execution mode. Start it with
+  #   docker compose --profile queue up -d
+  # and set REDIS_HOST=redis. Without REDIS_HOST the service runs in-process.
+  redis:
+    image: redis:7-alpine
+    profiles: ['queue']
+    command: ['redis-server', '--save', '', '--appendonly', 'no']
+    restart: unless-stopped
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
   cf-clearance-scraper:
     build: .
     image: cf-clearance-scraper:node22.23.4-deps-20261022
     container_name: cf-clearance-scraper
     restart: unless-stopped
-    stop_grace_period: 20s
+    stop_grace_period: ${STOP_GRACE_PERIOD:-30s}
     shm_size: 1gb
     mem_limit: 2g
     memswap_limit: 3g
@@ -37,6 +51,25 @@ services:
       CLARK_FINGERPRINT_TIMEZONE: ${CLARK_FINGERPRINT_TIMEZONE:-America/New_York}
       CLARK_FINGERPRINT_LOCALE: ${CLARK_FINGERPRINT_LOCALE:-en-US}
       CLARK_FINGERPRINT_NETWORK_PROFILE: ${CLARK_FINGERPRINT_NETWORK_PROFILE:-residential}
+      # Distributed queue (optional). Leave REDIS_HOST empty for in-process mode.
+      REDIS_HOST: ${REDIS_HOST:-}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_DB: ${REDIS_DB:-5}
+      REDIS_MEMORY_REJECT_PERCENT: ${REDIS_MEMORY_REJECT_PERCENT:-85}
+      QUEUE_PREFIX: ${QUEUE_PREFIX:-cfcs}
+      QUEUE_NAME: ${QUEUE_NAME:-cf-clearance-scraper-v1}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-6}
+      QUEUE_MAX_WAITING: ${QUEUE_MAX_WAITING:-100}
+      QUEUE_WAIT_TIMEOUT_MS: ${QUEUE_WAIT_TIMEOUT_MS:-110000}
+      REQUEST_DEADLINE_MS: ${REQUEST_DEADLINE_MS:-175000}
+      JOB_ATTEMPTS: ${JOB_ATTEMPTS:-2}
+      JOB_BACKOFF_MS: ${JOB_BACKOFF_MS:-1000}
+      RESULT_TTL_SECONDS: ${RESULT_TTL_SECONDS:-60}
+      MAX_RESULT_BYTES: ${MAX_RESULT_BYTES:-10485760}
+      RESULT_COMPRESSION: ${RESULT_COMPRESSION:-gzip}
+      # Required only when REDIS_HOST is set. Generate with:
+      #   openssl rand -base64 32
+      QUEUE_ENCRYPTION_KEY: ${QUEUE_ENCRYPTION_KEY:-}
     networks:
     - default
     - grok-gateway

@@ -4,6 +4,26 @@ const { createApp } = require('../src/app')
 const { createLogger } = require('../src/module/logger')
 const { createMetrics } = require('../src/module/metrics')
 
+const notReady = () => Object.assign(new Error('Browser is not ready'), {
+    code: 'BROWSER_NOT_READY',
+    statusCode: 503,
+    retryable: true,
+})
+
+function readinessStubs() {
+    return {
+        producer: {
+            submit: async () => { throw notReady() },
+        },
+        health: {
+            isStarted: () => false,
+            isReady: () => false,
+            isLive: () => true,
+            snapshot: () => ({ live: true, started: false, ready: false }),
+        },
+    }
+}
+
 function testApp() {
     const config = {
         clientKey: null,
@@ -14,13 +34,10 @@ function testApp() {
     }
     return createApp({
         config,
-        browserManager: {
-            isReady: () => false,
-            getBrowser: jest.fn(),
-        },
+        ...readinessStubs(),
         logger: createLogger({ writer: () => {} }),
         metrics: createMetrics(),
-    }).app
+    })
 }
 
 test('rejects a request without the configured auth token', async () => {

@@ -75,10 +75,46 @@ Environment variables used by the current implementation:
 | `CLARK_FINGERPRINT` | No | random | clark-browser master fingerprint seed. Omit for a fresh identity per launch. |
 | `CLARK_FINGERPRINT_PLATFORM` | No | `linux` | Spoofed OS platform (`windows`/`macos`/`linux`). |
 | `CLARK_FINGERPRINT_BRAND` | No | `Chrome` | UA Client Hints browser brand. |
-| `CLARK_FINGERPRINT_BRAND_VERSION` | No | `148.0.0.0` | UA Client Hints brand version. |
+| `CLARK_FINGERPRINT_BRAND_VERSION` | No | `156.0.0.0` | UA Client Hints brand version. |
 | `CLARK_FINGERPRINT_TIMEZONE` | No | `America/New_York` | Spoofed timezone. Align with your proxy's geography. |
 | `CLARK_FINGERPRINT_LOCALE` | No | `en-US` | Spoofed locale. |
 | `CLARK_FINGERPRINT_NETWORK_PROFILE` | No | `residential` | Network quality profile (`desktop`/`datacenter`/`residential`/`mobile`/`slow`). |
+
+### Distributed queue (optional)
+
+By default the service runs in-process: one browser per process, bounded by
+`BROWSER_LIMIT`. Setting `REDIS_HOST` switches to the Redis/BullMQ runtime, in
+which an HTTP request enqueues a job and a worker (in the same process or in
+another replica) executes it. Results are encrypted, stored in Redis with a
+short TTL, and streamed back to the waiting HTTP request.
+
+The queue is **opt-in**: leave `REDIS_HOST` empty to keep the previous
+behaviour. When it is set, `QUEUE_ENCRYPTION_KEY` is required and every replica
+must share it.
+
+```bash
+export QUEUE_ENCRYPTION_KEY="$(openssl rand -base64 32)"
+docker compose --profile queue up -d
+```
+
+| Variable | Required with queue | Default | Description |
+| --- | --- | --- | --- |
+| `REDIS_HOST` | Yes | unset | Enables the queue runtime when non-empty. |
+| `REDIS_PORT` / `REDIS_DB` | No | `6379` / `5` | Redis endpoint and logical database. |
+| `QUEUE_ENCRYPTION_KEY` | Yes | unset | Base64 of exactly 32 bytes; encrypts job payloads and results. |
+| `QUEUE_PREFIX` / `QUEUE_NAME` | No | `cfcs` / `cf-clearance-scraper-v1` | BullMQ key prefix and queue name. |
+| `WORKER_CONCURRENCY` | No | `6` | Jobs a single worker executes at once. |
+| `QUEUE_MAX_WAITING` | No | `100` | Maximum queued jobs before new submissions get `429`. |
+| `QUEUE_WAIT_TIMEOUT_MS` | No | `110000` | Maximum time a request may wait in the queue. |
+| `REQUEST_DEADLINE_MS` | No | `175000` | End-to-end deadline for a queued request. |
+| `JOB_ATTEMPTS` / `JOB_BACKOFF_MS` | No | `2` / `1000` | Attempts and exponential backoff for retryable failures. |
+| `RESULT_TTL_SECONDS` | No | `60` | How long a finished result stays in Redis. |
+| `MAX_RESULT_BYTES` | No | `10485760` | Maximum uncompressed result size. |
+| `REDIS_MEMORY_REJECT_PERCENT` | No | `85` | Reject new work above this Redis memory usage. |
+
+`QUEUE_WAIT_TIMEOUT_MS + BROWSER_TIMEOUT_MS` must be smaller than
+`REQUEST_DEADLINE_MS`. Use `docker-compose.test.yml` and `npm run
+test:integration` to exercise the queue against a disposable Redis.
 
 ## API Overview
 
@@ -270,7 +306,7 @@ Common responses from the current implementation:
 | `404` | `{ "code": 404, "message": "Not Found" }` | Route not found. |
 | `413` | `{ "code": 413, "message": "Payload Too Large" }` | Body exceeded 1 MiB or the form parameter limit. |
 | `415` | `{ "code": 415, "message": "Unsupported Media Type" }` | Unsupported request body encoding or charset. |
-| `429` | `{ "code": 429, "message": "Too Many Requests" }` | `browserLimit` was reached. |
+| `429` | `{ "code": 429, "message": "Too Many Requests" }` | `BROWSER_LIMIT` (in-process) or `QUEUE_MAX_WAITING` / Redis memory pressure (queue mode). |
 | `503` | `{ "code": 503, "message": "Service Unavailable" }` | Browser is starting, restarting, or draining. |
 | `504` | `{ "code": 504, "message": "Gateway Timeout" }` | The bounded browser task timed out. |
 | `500` | `{ "code": 500, "message": "Internal Server Error" }` | An unclassified endpoint failure occurred. |
@@ -297,12 +333,13 @@ the service is reachable exclusively through trusted proxies.
 - If browser startup is still in progress, requests return `503`.
 - Proxy credentials are applied at the browser context level when both `proxy.username` and `proxy.password` are provided.
 - Every request closes its Page and BrowserContext in a bounded cleanup path, including timeout and client-cancellation cases.
-- The browser engine is clark-browser (stealth Chromium) driven through Patchright. The `CLARK_FINGERPRINT_*` environment variables control the browser persona; keep them coherent (platform, timezone, locale, network profile) to avoid detection.
+- In queue mode the HTTP request does not own the browser. A worker picks up the encrypted job, executes it, stores the encrypted result in Redis, and the waiting request returns it. `SIGTERM` pauses new work, drains in-flight jobs, then closes the browser and Redis connections.
+- The browser engine is clark-browser / Chrome for Testing driven through Patchright. The `CLARK_FINGERPRINT_*` environment variables control the browser persona; keep them coherent (platform, timezone, locale, network profile) to avoid detection.
 
 ## Quick Questions and Answers
 
 ### Does It Open A New Browser On Every Request?
-No, a new context is started with each request and closed when the job is finished. Processes are executed with isolated contexts through a single browser.
+No, a new context is started with each request and closed when the job is finished. Processes are executed with isolated contexts through a single browser. In queue mode each replica still keeps one browser and runs up to `WORKER_CONCURRENCY` jobs against it.
 
 ### How Do I Limit The Browser Contexts That Can Open?
 Set `BROWSER_LIMIT`. The legacy `browserLimit` spelling remains supported. The default is `20`.

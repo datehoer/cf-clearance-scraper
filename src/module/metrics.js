@@ -21,14 +21,31 @@ function createMetrics() {
         return `${MODES.includes(mode) ? mode : 'unknown'}\0${OUTCOMES.includes(outcome) ? outcome : 'failure'}`
     }
 
+    function record(mode, outcome) {
+        const metricKey = key(mode, outcome)
+        totals.set(metricKey, (totals.get(metricKey) || 0) + 1)
+    }
+
     return Object.freeze({
+        contentType: 'text/plain; version=0.0.4; charset=utf-8',
         requestStarted() {
             activeRequests += 1
         },
         requestFinished(mode, outcome) {
             activeRequests = Math.max(0, activeRequests - 1)
-            const metricKey = key(mode, outcome)
-            totals.set(metricKey, (totals.get(metricKey) || 0) + 1)
+            record(mode, outcome)
+        },
+        // Facade used by the HTTP layer: returns a completion callback so a
+        // request is counted exactly once, whether it finished or was aborted.
+        startHttpRequest({ method, route } = {}) {
+            activeRequests += 1
+            let finished = false
+            return function finish({ statusCode, mode, outcome } = {}) {
+                if (finished) return
+                finished = true
+                activeRequests = Math.max(0, activeRequests - 1)
+                record(mode, outcome || (statusCode >= 200 && statusCode < 400 ? 'success' : 'failure'))
+            }
         },
         setBrowserReady(value) {
             browserReady = value === true

@@ -32,6 +32,37 @@ function boolean(env, name, fallback = false) {
     throw new Error(`${name} must be a boolean`)
 }
 
+// Distributed (Redis/BullMQ) settings. The queue is opt-in: leave REDIS_HOST
+// unset to keep the original single-process in-memory execution path.
+const QUEUE_DEFAULTS = Object.freeze({
+    name: 'cf-clearance-scraper-v1',
+    prefix: 'cfcs',
+    workerConcurrency: 6,
+    maxWaiting: 100,
+    attempts: 2,
+    backoffMs: 1000,
+    queueWaitMs: 110000,
+    requestDeadlineMs: 175000,
+    resultTtlSeconds: 60,
+    maxResultBytes: 10485760,
+    redisPort: 6379,
+    redisDb: 5,
+    rejectPercent: 85,
+})
+
+function optionalEncryptionKey(env, queueEnabled) {
+    const encoded = env.QUEUE_ENCRYPTION_KEY || ''
+    if (!queueEnabled) {
+        if (!encoded) return null
+        // Validate if provided even when the queue is disabled.
+    }
+    const key = Buffer.from(encoded, 'base64')
+    if (key.length !== 32 || key.toString('base64') !== encoded) {
+        throw new Error('QUEUE_ENCRYPTION_KEY must decode to 32 bytes (base64)')
+    }
+    return key
+}
+
 function loadConfig(env = process.env) {
     const development = env.NODE_ENV === 'development' || env.NODE_ENV === 'test'
     const clientKey = read(env, 'CLIENT_KEY', 'clientKey') || null
@@ -44,6 +75,24 @@ function loadConfig(env = process.env) {
         )
     }
 
+    const queueEnabled = Boolean(String(env.REDIS_HOST || '').trim())
+    const queueName = env.QUEUE_NAME || QUEUE_DEFAULTS.name
+    if (queueName.includes(':')) throw new Error('QUEUE_NAME must not contain :')
+    const compression = env.RESULT_COMPRESSION || 'gzip'
+    if (compression !== 'gzip') throw new Error('RESULT_COMPRESSION must be gzip')
+
+    const browserMs = integer(env, 'BROWSER_TIMEOUT_MS', 60000, {
+        legacyName: 'timeOut',
+        max: 600000,
+    })
+    const queueWaitMs = integer(env, 'QUEUE_WAIT_TIMEOUT_MS', QUEUE_DEFAULTS.queueWaitMs)
+    const requestMs = integer(env, 'REQUEST_DEADLINE_MS', QUEUE_DEFAULTS.requestDeadlineMs)
+    if (queueEnabled && queueWaitMs + browserMs >= requestMs) {
+        throw new Error(
+            'QUEUE_WAIT_TIMEOUT_MS + BROWSER_TIMEOUT_MS must be less than REQUEST_DEADLINE_MS',
+        )
+    }
+
     return Object.freeze({
         port: integer(env, 'PORT', 3000, { max: 65535 }),
         host: read(env, 'HOST') || '0.0.0.0',
@@ -51,10 +100,7 @@ function loadConfig(env = process.env) {
             legacyName: 'browserLimit',
             max: 100,
         }),
-        browserTimeoutMs: integer(env, 'BROWSER_TIMEOUT_MS', 60000, {
-            legacyName: 'timeOut',
-            max: 600000,
-        }),
+        browserTimeoutMs: browserMs,
         browserRetryDelayMs: integer(env, 'BROWSER_RETRY_DELAY_MS', 3000, {
             max: 60000,
         }),
@@ -75,11 +121,41 @@ function loadConfig(env = process.env) {
         authToken,
         auditHashKey: read(env, 'AUDIT_HASH_KEY') || null,
         allowUnauthenticated,
+        queue: Object.freeze({
+            enabled: queueEnabled,
+            prefix: env.QUEUE_PREFIX || QUEUE_DEFAULTS.prefix,
+            name: queueName,
+            workerConcurrency: integer(env, 'WORKER_CONCURRENCY', QUEUE_DEFAULTS.workerConcurrency, { max: 100 }),
+            maxWaiting: integer(env, 'QUEUE_MAX_WAITING', QUEUE_DEFAULTS.maxWaiting, { min: 0 }),
+            attempts: integer(env, 'JOB_ATTEMPTS', QUEUE_DEFAULTS.attempts, { max: 10 }),
+            backoffMs: integer(env, 'JOB_BACKOFF_MS', QUEUE_DEFAULTS.backoffMs, { min: 0, max: 60000 }),
+        }),
+        redis: Object.freeze({
+            host: queueEnabled ? String(env.REDIS_HOST).trim() : null,
+            port: integer(env, 'REDIS_PORT', QUEUE_DEFAULTS.redisPort, { max: 65535 }),
+            db: integer(env, 'REDIS_DB', QUEUE_DEFAULTS.redisDb, { min: 0, max: 15 }),
+            rejectPercent: integer(env, 'REDIS_MEMORY_REJECT_PERCENT', QUEUE_DEFAULTS.rejectPercent, { max: 100 }),
+        }),
+        timeouts: Object.freeze({
+            queueWaitMs,
+            browserMs,
+            requestMs,
+        }),
+        result: Object.freeze({
+            ttlSeconds: integer(env, 'RESULT_TTL_SECONDS', QUEUE_DEFAULTS.resultTtlSeconds, { max: 3600 }),
+            maxBytes: integer(env, 'MAX_RESULT_BYTES', QUEUE_DEFAULTS.maxResultBytes),
+            compression,
+        }),
+        browser: Object.freeze({
+            retryDelayMs: integer(env, 'BROWSER_RETRY_DELAY_MS', 3000, { max: 60000 }),
+        }),
+        encryptionKey: optionalEncryptionKey(env, queueEnabled),
     })
 }
 
 module.exports = {
     LEGACY_ENV,
+    QUEUE_DEFAULTS,
     boolean,
     integer,
     loadConfig,

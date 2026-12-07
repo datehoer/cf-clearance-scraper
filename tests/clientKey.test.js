@@ -4,11 +4,27 @@ const { createApp } = require('../src/app')
 const { createLogger } = require('../src/module/logger')
 const { createMetrics } = require('../src/module/metrics')
 
-function testApp() {
-    const browserManager = {
-        isReady: () => false,
-        getBrowser: jest.fn(),
+const notReady = () => Object.assign(new Error('Browser is not ready'), {
+    code: 'BROWSER_NOT_READY',
+    statusCode: 503,
+    retryable: true,
+})
+
+function readinessStubs() {
+    return {
+        producer: {
+            submit: async () => { throw notReady() },
+        },
+        health: {
+            isStarted: () => false,
+            isReady: () => false,
+            isLive: () => true,
+            snapshot: () => ({ live: true, started: false, ready: false }),
+        },
     }
+}
+
+function testApp() {
     const config = {
         clientKey: 'client-key-123',
         authToken: null,
@@ -19,10 +35,10 @@ function testApp() {
     const logger = createLogger({ writer: () => {} })
     return createApp({
         config,
-        browserManager,
+        ...readinessStubs(),
         logger,
         metrics: createMetrics(),
-    }).app
+    })
 }
 
 test('rejects a request without the configured client key', async () => {
