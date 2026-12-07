@@ -265,8 +265,11 @@ Common responses from the current implementation:
 | --- | --- | --- |
 | `200` | `{ "code": 200, ... }` | Request succeeded. The payload field depends on `mode`. |
 | `400` | `{ "code": 400, "message": "Bad Request", "schema": [...] }` | Request body failed schema validation. |
+| `400` | `{ "code": 400, "message": "Bad Request" }` | Malformed JSON or form data. |
 | `401` | `{ "code": 401, "message": "Unauthorized" }` | `CLIENT_KEY` or `authToken` validation failed. |
 | `404` | `{ "code": 404, "message": "Not Found" }` | Route not found. |
+| `413` | `{ "code": 413, "message": "Payload Too Large" }` | Body exceeded 1 MiB or the form parameter limit. |
+| `415` | `{ "code": 415, "message": "Unsupported Media Type" }` | Unsupported request body encoding or charset. |
 | `429` | `{ "code": 429, "message": "Too Many Requests" }` | `browserLimit` was reached. |
 | `503` | `{ "code": 503, "message": "Service Unavailable" }` | Browser is starting, restarting, or draining. |
 | `504` | `{ "code": 504, "message": "Gateway Timeout" }` | The bounded browser task timed out. |

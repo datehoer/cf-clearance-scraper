@@ -24,7 +24,7 @@ function clarkFingerprintArgs(env) {
     const seed = env.CLARK_FINGERPRINT || String(Math.floor(10000 + Math.random() * 90000))
     const platform = env.CLARK_FINGERPRINT_PLATFORM || 'linux'
     const brand = env.CLARK_FINGERPRINT_BRAND || 'Chrome'
-    const brandVersion = env.CLARK_FINGERPRINT_BRAND_VERSION || '148.0.0.0'
+    const brandVersion = env.CLARK_FINGERPRINT_BRAND_VERSION || '156.0.0.0'
     const timezone = env.CLARK_FINGERPRINT_TIMEZONE || 'America/New_York'
     const locale = env.CLARK_FINGERPRINT_LOCALE || 'en-US'
     const networkProfile = env.CLARK_FINGERPRINT_NETWORK_PROFILE || 'residential'

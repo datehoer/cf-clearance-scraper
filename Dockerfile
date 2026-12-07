@@ -1,10 +1,10 @@
-FROM node:20-trixie
+FROM node:22.23.4-trixie
 
 # clark-browser (stealth Chromium) needs GLIBC >= 2.38, which trixie provides.
 # System deps mirror clark-browser's own runtime image.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    curl \
+    curl unzip \
     tini \
     xvfb \
     libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 \
@@ -17,28 +17,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-noto-color-emoji fonts-unifont fonts-freefont-ttf \
     && rm -rf /var/lib/apt/lists/*
 
-# Download and verify the clark-browser stealth Chromium binary.
-ENV CLARK_VERSION=chromium-v148.0.7778.96-stealth5 \
-    CLARK_SHA256=30cca952d11d94ca3424ac184b100c88ba686bfb87f2aaf4668ac5767562bd67 \
-    CLARK_DIR=/opt/clark-browser
+# Clark's latest release still contains Chromium 148. Use the patched official
+# Chrome for Testing build instead of keeping that unsupported browser engine.
+ARG CHROME_VERSION=156.0.8078.47
+ARG CHROME_SHA256=e6c94490f0b6b337225aeb2d2a5034858516b7017356980ba94f5176d8774a50
+RUN curl -fsSL -o /tmp/chrome.zip \
+      "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/chrome-linux64.zip" && \
+    echo "${CHROME_SHA256}  /tmp/chrome.zip" | sha256sum -c - && \
+    mkdir -p /opt/google && unzip -q /tmp/chrome.zip -d /opt/google && \
+    mv /opt/google/chrome-linux64 /opt/google/chrome && \
+    /opt/google/chrome/chrome --version && rm /tmp/chrome.zip
 
-RUN mkdir -p "$CLARK_DIR" && \
-    curl -fsSL -o /tmp/clark-browser.tar.gz \
-      "https://github.com/clark-labs-inc/clark-browser/releases/download/${CLARK_VERSION}/clark-browser-linux-x64.tar.gz" && \
-    echo "${CLARK_SHA256}  /tmp/clark-browser.tar.gz" | sha256sum -c - && \
-    tar -xzf /tmp/clark-browser.tar.gz -C "$CLARK_DIR" && \
-    chmod +x "$CLARK_DIR/chrome" "$CLARK_DIR/headless_shell" && \
-    rm /tmp/clark-browser.tar.gz
-
-ENV CHROME_BIN=/opt/clark-browser/chrome
-ENV CHROME_PATH=/opt/clark-browser/chrome
+ENV CHROME_BIN=/opt/google/chrome/chrome
+ENV CHROME_PATH=/opt/google/chrome/chrome
 
 WORKDIR /app
 
-COPY package*.json ./
+COPY --chown=node:node package*.json ./
 
 RUN npm ci --omit=dev
-COPY . .
+COPY --chown=node:node . .
 
 RUN chmod 755 /app/docker-entrypoint.sh
 

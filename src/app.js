@@ -1,4 +1,5 @@
 const crypto = require('node:crypto')
+const { STATUS_CODES } = require('node:http')
 
 const bodyParser = require('body-parser')
 const cors = require('cors')
@@ -58,6 +59,13 @@ function publicMessage(statusCode) {
     return 'Internal Server Error'
 }
 
+function handleBodyParseError(error, req, res, next) {
+    if (req.aborted || error.type === 'request.aborted') return
+    const status = error.status ?? error.statusCode
+    if (!Number.isInteger(status) || status < 400 || status >= 500) return next(error)
+    res.status(status).json({ code: status, message: STATUS_CODES[status] || 'Bad Request' })
+}
+
 function createApp({ config, browserManager, logger, metrics }) {
     const app = express()
     const fingerprint = createAuditFingerprinter(config.auditHashKey)
@@ -68,8 +76,6 @@ function createApp({ config, browserManager, logger, metrics }) {
     app.disable('x-powered-by')
     if (config.trustProxyHops > 0) app.set('trust proxy', config.trustProxyHops)
     app.use(cors())
-    app.use(bodyParser.json({ limit: '1mb' }))
-    app.use(bodyParser.urlencoded({ extended: true, limit: '1mb' }))
 
     app.get('/livez', (_req, res) => {
         res.status(200).json({ live: true })
@@ -92,7 +98,14 @@ function createApp({ config, browserManager, logger, metrics }) {
         res.status(200).type('text/plain; version=0.0.4').send(metrics.render())
     })
 
-    app.post('/cf-clearance-scraper', async (req, res) => {
+    app.post('/cf-clearance-scraper',
+        bodyParser.json({ limit: '1mb' }),
+        bodyParser.urlencoded({ extended: true, limit: '1mb' }),
+        handleBodyParseError,
+        handleScraperRequest,
+    )
+
+    async function handleScraperRequest(req, res) {
         const startedAt = Date.now()
         const requestId = crypto.randomUUID()
         const sourceId = fingerprint(req.ip || req.socket?.remoteAddress)
@@ -206,14 +219,10 @@ function createApp({ config, browserManager, logger, metrics }) {
             res.removeListener('close', abort)
             if (!metricFinished) finish(500, { event: 'http_request_failed' })
         }
-    })
+    }
 
-    app.use((error, _req, res, _next) => {
-        if (res.headersSent) return
-        if (error instanceof SyntaxError && error.status === 400) {
-            res.status(400).json({ code: 400, message: 'Bad Request' })
-            return
-        }
+    app.use((error, _req, res, next) => {
+        if (res.headersSent) return next(error)
         res.status(500).json({ code: 500, message: 'Internal Server Error' })
     })
 

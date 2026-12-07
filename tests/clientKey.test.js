@@ -39,3 +39,21 @@ test('accepts the configured client key before checking browser readiness', asyn
         .send({ url: 'https://example.com', mode: 'source' })
         .expect(503)
 })
+
+test.each([
+    ['application/json', '{', 400, 'Bad Request'],
+    ['application/json', JSON.stringify('x'.repeat(1024 * 1024)), 413, 'Payload Too Large'],
+    ['application/json; charset=iso-8859-1', '{}', 415, 'Unsupported Media Type'],
+])('returns the public parser error for %s (%#)', async (type, body, code, message) => {
+    await request(testApp()).post('/cf-clearance-scraper')
+        .set('Content-Type', type)
+        .send(body)
+        .expect(code, { code, message })
+})
+
+test('an unknown route returns 404 even when the body is malformed', async () => {
+    await request(testApp()).post('/unknown')
+        .type('json')
+        .send('{')
+        .expect(404, { code: 404, message: 'Not Found' })
+})

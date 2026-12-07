@@ -25,10 +25,13 @@ const NUMBER_FIELDS = new Set([
 
 function sanitizeString(value) {
     if (typeof value !== 'string') return undefined
+    if (/<\/?(?:html|head|body|script|style|iframe|div|span)(?:\s|>)/iu.test(value)) {
+        return '[redacted-html]'
+    }
     return value
         .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/giu, '[redacted-url]')
         .replace(/\b(?:Bearer|Basic)\s+\S+/giu, '[redacted-authorization]')
-        .replace(/\b(password|authorization|cookie|token|client[_-]?key|auth[_-]?token|proxy)\s*[=:]\s*\S+/giu, '$1=[redacted]')
+        .replace(/\b(password|passwd|authorization|cookie|token|client[_-]?key|auth[_-]?token|proxy|encryption[_-]?key|payload|html|source)\s*[=:]\s*\S+/giu, '$1=[redacted]')
         .replace(/[\u0000-\u001f\u007f]/gu, ' ')
         .slice(0, 256)
 }
@@ -46,16 +49,17 @@ function createLogger({ writer = process.stdout, pod = process.env.HOSTNAME || '
                 pod: sanitizeString(String(pod)) || 'unknown',
             }
             for (const field of SAFE_FIELDS) {
-                const value = input?.[field]
+                if (!input || !Object.hasOwn(input, field)) continue
+                const value = input[field]
                 if (value === undefined) continue
                 const sanitized = NUMBER_FIELDS.has(field)
                     ? safeNumber(value)
                     : sanitizeString(String(value))
                 if (sanitized !== undefined) entry[field] = sanitized
             }
-            if (input?.error instanceof Error) {
+            if (input && Object.hasOwn(input, 'error') && input.error instanceof Error) {
                 entry.errorName = sanitizeString(input.error.name)
-                if (typeof input.error.code === 'string') {
+                if (Object.hasOwn(input.error, 'code') && typeof input.error.code === 'string') {
                     entry.errorCode = sanitizeString(input.error.code)
                 }
             }

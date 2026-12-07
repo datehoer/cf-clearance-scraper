@@ -24,3 +24,16 @@ test('audit fingerprints are stable and do not contain the source value', () => 
     expect(fingerprint('192.0.2.10')).not.toContain('192.0.2.10')
     expect(fingerprint('192.0.2.10')).not.toBe(fingerprint('192.0.2.11'))
 })
+
+test('redacts sensitive values within allowlisted fields and ignores inherited fields', () => {
+    const lines = []
+    const logger = createLogger({ writer: line => lines.push(line) })
+    const input = Object.create({ requestId: 'inherited' })
+    input.event = 'payload=secret encryption_key=secret passwd=secret'
+    input.error = Object.assign(new Error(), { code: '<div>private page</div>' })
+    logger.error(input)
+    const entry = JSON.parse(lines[0])
+    expect(entry.event).toBe('payload=[redacted] encryption_key=[redacted] passwd=[redacted]')
+    expect(entry.errorCode).toBe('[redacted-html]')
+    expect(entry).not.toHaveProperty('requestId')
+})
