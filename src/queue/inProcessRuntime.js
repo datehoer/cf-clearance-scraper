@@ -3,16 +3,21 @@
 // It exposes the same surface as createQueueRuntime (producer.submit,
 // start/pause/close/snapshot/isReady) so the HTTP layer and lifecycle code do
 // not need to know which execution model is active. Concurrency is bounded by
-// BROWSER_LIMIT, preserving the pre-queue behaviour of this service.
+// BROWSER_LIMIT, preserving the pre-queue behaviour of this service. Native
+// cfsolve jobs keep their own bounded slots instead of taking a browser slot.
 
 const getSource = require('../endpoints/getSource')
+const cfsolveSource = require('../endpoints/cfsolveSource')
 const solveTurnstileMin = require('../endpoints/solveTurnstile.min')
 const solveTurnstileMax = require('../endpoints/solveTurnstile.max')
 const wafSession = require('../endpoints/wafSession')
+const { createBoundedJobRunner } = require('../module/boundedJobRunner')
+const { createCfsolveProducer } = require('../module/cfsolveProducer')
 const { createJobExecutor } = require('../module/jobExecutor')
 
 const DEFAULT_ENDPOINTS = Object.freeze({
     getSource,
+    cfsolveSource,
     solveTurnstileMin,
     solveTurnstileMax,
     wafSession,
@@ -27,30 +32,66 @@ function createLocalRuntime({
     browserManager,
     endpoints = DEFAULT_ENDPOINTS,
     logger,
+    metrics,
+    clock = { now: Date.now },
 } = {}) {
     const maxConcurrent = config.browserLimit
     const executor = createJobExecutor({
         browserManager,
         browserTimeoutMs: config.browserTimeoutMs,
         endpoints,
+        metrics,
     })
     let active = 0
     let paused = false
     let closed = false
 
-    async function submit(data, { signal, requestTimeoutMs } = {}) {
+    async function submit(data, { signal, requestId, requestTimeoutMs } = {}) {
         if (closed || paused) throw serviceError('SERVICE_UNAVAILABLE', 503, true)
         if (signal?.aborted) throw serviceError('REQUEST_ABORTED', 499, false)
         if (active >= maxConcurrent) throw serviceError('TOO_MANY_REQUESTS', 429, true)
 
         active += 1
         try {
-            const result = await executor.execute(data, { signal, requestTimeoutMs })
+            const result = await executor.execute(data, { signal, requestId, requestTimeoutMs })
             if (signal?.aborted) throw serviceError('REQUEST_ABORTED', 499, false)
             return result
         } finally {
             active -= 1
         }
+    }
+
+    // The native engine never waits for the browser, so it is admitted by its
+    // own runner and only borrows the local executor as its recovery path.
+    const requestDeadlineMs = config.timeouts?.requestMs ?? config.browserTimeoutMs ?? 60000
+    const sourceDeadlineMs = Math.min(
+        requestDeadlineMs,
+        config.timeouts?.sourceRequestMs || requestDeadlineMs,
+    )
+    const cfsolveRunner = createBoundedJobRunner({
+        execute: (data, { signal, requestId, timeoutMs }) => executor.execute(data, {
+            signal,
+            requestId,
+            requestTimeoutMs: timeoutMs,
+        }),
+        concurrency: config.queue?.cfsolveWorkerConcurrency ?? 1,
+        maxWaiting: config.queue?.maxWaiting,
+        requestTimeoutMs: sourceDeadlineMs,
+    })
+    const cfsolveProducer = createCfsolveProducer({
+        nativeProducer: cfsolveRunner,
+        browserProducer: { submit },
+        requestDeadlineMs: sourceDeadlineMs,
+        clock,
+        logger,
+    })
+    const producer = {
+        submit(data, options) {
+            if (data?.mode === 'source' && data?.engine === 'cfsolve') {
+                return cfsolveProducer.submit(data, options)
+            }
+            return submit(data, options)
+        },
     }
 
     async function start() {
@@ -85,7 +126,7 @@ function createLocalRuntime({
     }
 
     return {
-        producer: { submit },
+        producer,
         start,
         pause,
         close,

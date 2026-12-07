@@ -322,6 +322,7 @@ test('assembles isolated Redis clients, BullMQ components, and module factories 
         browserManager: harness.browserManager,
         browserTimeoutMs: config.timeouts.browserMs,
         endpoints,
+        metrics,
     })
     expect(harness.factories.createJobProcessor).toHaveBeenCalledWith({
         codec: harness.codec,
@@ -350,7 +351,15 @@ test('assembles isolated Redis clients, BullMQ components, and module factories 
         clock,
         logger,
     })
-    expect(runtime.producer).toBe(harness.producer)
+    // The runtime exposes a routing facade: browser modes delegate to the
+    // distributed producer, while the native engine keeps its own slots.
+    expect(runtime.producer).not.toBe(harness.producer)
+    // Browser modes delegate straight to the distributed producer.
+    void runtime.producer.submit({ mode: 'source', url: 'https://example.test/' })
+    expect(harness.producer.submit).toHaveBeenCalledWith(
+        { mode: 'source', url: 'https://example.test/' },
+        undefined,
+    )
     expect(metrics.bindCollector).toHaveBeenCalledTimes(1)
 
     const serializedSnapshot = JSON.stringify(runtime.snapshot())

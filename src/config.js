@@ -87,6 +87,9 @@ function loadConfig(env = process.env) {
     })
     const queueWaitMs = integer(env, 'QUEUE_WAIT_TIMEOUT_MS', QUEUE_DEFAULTS.queueWaitMs)
     const requestMs = integer(env, 'REQUEST_DEADLINE_MS', QUEUE_DEFAULTS.requestDeadlineMs)
+    // Upper bound for one native cfsolve source attempt, including browser
+    // fallback arbitration. The effective deadline is min(source, request).
+    const sourceRequestMs = integer(env, 'SOURCE_REQUEST_DEADLINE_MS', 150000, { max: 600000 })
     if (queueEnabled && queueWaitMs + browserMs >= requestMs) {
         throw new Error(
             'QUEUE_WAIT_TIMEOUT_MS + BROWSER_TIMEOUT_MS must be less than REQUEST_DEADLINE_MS',
@@ -129,6 +132,9 @@ function loadConfig(env = process.env) {
             maxWaiting: integer(env, 'QUEUE_MAX_WAITING', QUEUE_DEFAULTS.maxWaiting, { min: 0 }),
             attempts: integer(env, 'JOB_ATTEMPTS', QUEUE_DEFAULTS.attempts, { max: 10 }),
             backoffMs: integer(env, 'JOB_BACKOFF_MS', QUEUE_DEFAULTS.backoffMs, { min: 0, max: 60000 }),
+            // Native cfsolve jobs run in bounded worker-local slots, separate
+            // from browser (BullMQ) capacity.
+            cfsolveWorkerConcurrency: integer(env, 'CFSOLVE_WORKER_CONCURRENCY', 1, { max: 100 }),
         }),
         redis: Object.freeze({
             host: queueEnabled ? String(env.REDIS_HOST).trim() : null,
@@ -140,6 +146,7 @@ function loadConfig(env = process.env) {
             queueWaitMs,
             browserMs,
             requestMs,
+            sourceRequestMs,
         }),
         result: Object.freeze({
             ttlSeconds: integer(env, 'RESULT_TTL_SECONDS', QUEUE_DEFAULTS.resultTtlSeconds, { max: 3600 }),

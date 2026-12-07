@@ -14,6 +14,12 @@ const SAFE_FIELDS = Object.freeze([
     'attempt',
     'errorCode',
     'signal',
+    // Native cfsolve diagnostics: closed enums and bounded numbers only.
+    'stage',
+    'kind',
+    'engine',
+    'upstreamStatus',
+    'exitCode',
 ])
 
 const NUMBER_FIELDS = new Set([
@@ -21,6 +27,8 @@ const NUMBER_FIELDS = new Set([
     'durationMs',
     'activeRequests',
     'attempt',
+    'upstreamStatus',
+    'exitCode',
 ])
 
 function sanitizeString(value) {

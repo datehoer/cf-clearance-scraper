@@ -7,11 +7,14 @@ const {
 const { connect: defaultConnect } = require('../module/connectBrowser')
 
 const getSource = require('../endpoints/getSource')
+const cfsolveSource = require('../endpoints/cfsolveSource')
 const solveTurnstileMin = require('../endpoints/solveTurnstile.min')
 const solveTurnstileMax = require('../endpoints/solveTurnstile.max')
 const wafSession = require('../endpoints/wafSession')
 const { buildBrowserLaunchOptions } = require('../module/browserLaunchOptions')
 const { createBrowserManager } = require('../module/browserManager')
+const { createBoundedJobRunner } = require('../module/boundedJobRunner')
+const { createCfsolveProducer } = require('../module/cfsolveProducer')
 const { createJobExecutor } = require('../module/jobExecutor')
 const { createJobProducer } = require('./jobProducer')
 const { createJobProcessor } = require('./jobWorker')
@@ -38,6 +41,7 @@ const SAFE_HEALTH_FIELDS = Object.freeze([
 
 const defaultEndpoints = Object.freeze({
     getSource,
+    cfsolveSource,
     solveTurnstileMin,
     solveTurnstileMax,
     wafSession,
@@ -180,6 +184,7 @@ function assembleRuntimeComponents({
         browserManager,
         browserTimeoutMs: config.timeouts.browserMs,
         endpoints,
+        metrics,
     })
     const processor = factories.createJobProcessor({
         codec,
@@ -209,7 +214,7 @@ function assembleRuntimeComponents({
         concurrency: config.queue.workerConcurrency,
         autorun: false,
     })
-    const producer = factories.createJobProducer({
+    const browserProducer = factories.createJobProducer({
         queue,
         queueEvents,
         redis: producerRedis,
@@ -225,6 +230,39 @@ function assembleRuntimeComponents({
         clock,
         logger,
     })
+
+    // The native cfsolve engine runs in this process, outside BullMQ, and keeps
+    // its own bounded slots. It only owns the source deadline; the browser
+    // producer above owns browser capacity.
+    const sourceDeadlineMs = Math.min(
+        config.timeouts.requestMs,
+        config.timeouts.sourceRequestMs || config.timeouts.requestMs,
+    )
+    const cfsolveRunner = factories.createBoundedJobRunner({
+        execute: (data, { signal, requestId, timeoutMs }) => executor.execute(data, {
+            signal,
+            requestId,
+            requestTimeoutMs: timeoutMs,
+        }),
+        concurrency: config.queue?.cfsolveWorkerConcurrency ?? 1,
+        maxWaiting: config.queue?.maxWaiting,
+        requestTimeoutMs: sourceDeadlineMs,
+    })
+    const cfsolveProducer = factories.createCfsolveProducer({
+        nativeProducer: cfsolveRunner,
+        browserProducer,
+        requestDeadlineMs: sourceDeadlineMs,
+        clock,
+        logger,
+    })
+    const producer = {
+        submit(data, options) {
+            if (data?.mode === 'source' && data?.engine === 'cfsolve') {
+                return cfsolveProducer.submit(data, options)
+            }
+            return browserProducer.submit(data, options)
+        },
+    }
 
     return {
         producerRedis,
@@ -554,6 +592,8 @@ function createQueueRuntime({
     createJobExecutor: createJobExecutorFactory = createJobExecutor,
     createJobProcessor: createJobProcessorFactory = createJobProcessor,
     createJobProducer: createJobProducerFactory = createJobProducer,
+    createBoundedJobRunner: createBoundedJobRunnerFactory = createBoundedJobRunner,
+    createCfsolveProducer: createCfsolveProducerFactory = createCfsolveProducer,
 } = {}) {
     const components = assembleRuntimeComponents({
         config,
@@ -577,6 +617,8 @@ function createQueueRuntime({
             createJobExecutor: createJobExecutorFactory,
             createJobProcessor: createJobProcessorFactory,
             createJobProducer: createJobProducerFactory,
+            createBoundedJobRunner: createBoundedJobRunnerFactory,
+            createCfsolveProducer: createCfsolveProducerFactory,
         },
     })
     bindMetricsCollector({ metrics, clock, ...components })

@@ -147,7 +147,7 @@ async function main(options = {}) {
                 logger,
                 metrics,
             })
-            runtime = createLocalRuntime({ config, browserManager, logger })
+            runtime = createLocalRuntime({ config, browserManager, logger, metrics })
         }
         lifecycle = typeof installShutdown === 'function'
             ? await Promise.resolve(installShutdown({

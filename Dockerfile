@@ -1,3 +1,20 @@
+# Native cfsolve runner: pins the solver revision that the JS contract was
+# validated against. Cache mounts are omitted so classic `docker build` works.
+FROM rust:1.98.0-trixie AS cfsolve-builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      cmake clang libclang-dev pkg-config python3 \
+    && rm -rf /var/lib/apt/lists/*
+ENV CARGO_HTTP_TIMEOUT=30 CARGO_NET_RETRY=1
+WORKDIR /build
+COPY native/cfsolve-runner/ ./
+RUN cargo build --release --locked -j 2 && \
+    cargo test --release --locked -j 2 && \
+    cargo metadata --locked --offline --format-version 1 \
+      --filter-platform x86_64-unknown-linux-gnu > /tmp/cfsolve-metadata.json && \
+    mkdir -p /out && cp target/release/cfsolve-source /out/ && \
+    python3 package-assets.py /tmp/cfsolve-metadata.json /out
+
 FROM node:22.23.4-trixie
 
 # clark-browser (stealth Chromium) needs GLIBC >= 2.38, which trixie provides.
@@ -37,6 +54,9 @@ COPY --chown=node:node package*.json ./
 
 RUN npm ci --omit=dev
 COPY --chown=node:node . .
+
+# Native source engine (binary + the pinned solver profile and its answer files).
+COPY --from=cfsolve-builder /out/ /opt/cfsolve/
 
 RUN chmod 755 /app/docker-entrypoint.sh
 

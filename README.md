@@ -111,10 +111,63 @@ docker compose --profile queue up -d
 | `RESULT_TTL_SECONDS` | No | `60` | How long a finished result stays in Redis. |
 | `MAX_RESULT_BYTES` | No | `10485760` | Maximum uncompressed result size. |
 | `REDIS_MEMORY_REJECT_PERCENT` | No | `85` | Reject new work above this Redis memory usage. |
+| `CFSOLVE_WORKER_CONCURRENCY` | No | `1` | Concurrent native cfsolve source jobs per process, separate from browser and queue capacity. |
+| `SOURCE_REQUEST_DEADLINE_MS` | No | `150000` | Upper bound for one native cfsolve attempt plus its browser recovery; the effective deadline is `min(this, REQUEST_DEADLINE_MS)`. |
+| `CFSOLVE_BIN` | No | `/opt/cfsolve/cfsolve-source` | Absolute path of the native runner. Override for local builds. |
+| `CFSOLVE_PROFILE` | No | `/opt/cfsolve/profiles/safari-26-ios.json` | Absolute path of the pinned solver profile; its answer files must stay beside it. |
 
 `QUEUE_WAIT_TIMEOUT_MS + BROWSER_TIMEOUT_MS` must be smaller than
 `REQUEST_DEADLINE_MS`. Use `docker-compose.test.yml` and `npm run
 test:integration` to exercise the queue against a disposable Redis.
+
+### Native source engine (cfsolve, optional)
+
+`{"mode":"source","engine":"cfsolve","url":"https://example.com/jobs"}`
+serves the HTML from the native [cfsolve](https://github.com/chris124567/cfsolve)
+solver instead of a browser. It returns a `cf_clearance` cookie for challenge
+pages and plain HTML for normal pages, so it needs no browser slot and no
+Xvfb. The URL must be credential-free HTTPS; `proxy` is supported and is passed
+to the solver over stdin.
+
+Response shape:
+
+```json
+{
+  "source": "<html>...</html>",
+  "code": 200,
+  "status": 200,
+  "finalUrl": "https://example.com/jobs",
+  "engine_used": "cfsolve"
+}
+```
+
+Behaviour worth knowing:
+
+- Target statuses such as 404/410 are preserved as engine successes. A page
+  that still looks like a Cloudflare challenge is never returned as a result.
+- On a native failure the same authenticated request falls back once to the
+  browser source path, and the response carries
+  `engine_used: "browser"` plus
+  `fallback: {from:"cfsolve",to:"browser",attempted:true,error:{...}}`.
+  Cancellation and invalid redirect targets do not trigger recovery.
+- The native engine fetches HTML; it does not run the target site's business
+  JavaScript. Use the browser engine when you need executed pages.
+- A worker keeps a bounded, in-memory `cf_clearance` cache keyed by origin,
+  profile, and full proxy route (capped at 128 entries, five minutes, and the
+  cookie's own expiry). Login cookies and HTML are never cached.
+- Errors use classified `CFSOLVE_*` codes with safe `errorDetails`
+  (`kind`, `stage`, `upstreamStatus`, `exitCode`, `signal`). Native messages,
+  bodies, headers, and proxy credentials are never returned.
+- Metrics: `cfcs_cfsolve_requests_total{outcome,status_class}`,
+  `cfcs_cfsolve_execution_seconds{outcome}`, and
+  `cfcs_cfsolve_session_cache_total{event}`.
+
+The image builds the pinned runner (`native/cfsolve-runner`, `cargo build
+--release --locked`) and installs it with the solver profile under
+`/opt/cfsolve`. For a local build you need the toolchain pinned in
+`native/cfsolve-runner/rust-toolchain.toml` plus CMake, a C/C++ compiler,
+libclang, and Git; point `CFSOLVE_BIN` and `CFSOLVE_PROFILE` at the built
+artifacts afterwards.
 
 ## API Overview
 
@@ -229,6 +282,9 @@ Successful response shape:
   "code": 200
 }
 ```
+
+Add `"engine": "cfsolve"` to serve the same page from the native solver
+instead of a browser; see [Native source engine](#native-source-engine-cfsolve-optional).
 
 ### 2. Create Cloudflare WAF Session
 

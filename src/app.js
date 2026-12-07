@@ -5,6 +5,7 @@ const bodyParser = require('body-parser')
 const cors = require('cors')
 const express = require('express')
 
+const { cfsolveDetails, publicCfsolveFallback } = require('./module/cfsolveErrors')
 const reqValidate = require('./module/reqValidate')
 const { isValidRequestTimeout } = require('./module/requestTimeout')
 
@@ -352,6 +353,10 @@ function createApp({
 
             const statusCode = publicStatus(error)
             if (statusCode !== null) {
+                // Only classified enums and numbers reach the client; native
+                // diagnostics stay in the logs.
+                const errorDetails = cfsolveDetails(error.code, error.errorDetails)
+                const fallback = publicCfsolveFallback(error.fallback)
                 if (statusCode === 429 && error.retryable === true) {
                     res.set('Retry-After', '1')
                 }
@@ -364,11 +369,19 @@ function createApp({
                     totalMs: elapsedMs(),
                     outcome: httpOutcome(statusCode),
                     errorCode: error?.code,
+                    ...errorDetails,
+                    message: publicMessage(error, statusCode),
                     error,
                 })
                 res.status(statusCode).json({
                     code: statusCode,
                     message: publicMessage(error, statusCode),
+                    ...(error.code ? { errorCode: error.code } : {}),
+                    ...(typeof error.retryable === 'boolean' ? { retryable: error.retryable } : {}),
+                    ...(errorDetails ? { errorDetails } : {}),
+                    ...(fallback
+                        ? { fallback, engine_used: fallback.attempted ? 'browser' : 'cfsolve' }
+                        : {}),
                 })
                 return
             }
@@ -383,7 +396,14 @@ function createApp({
                 outcome: 'failure',
                 errorCode: 'INTERNAL_ERROR',
             })
-            res.status(500).json({ code: 500, message: 'Internal Server Error' })
+            const fallback = publicCfsolveFallback(error?.fallback)
+            res.status(500).json({
+                code: 500,
+                message: 'Internal Server Error',
+                ...(fallback
+                    ? { fallback, engine_used: fallback.attempted ? 'browser' : 'cfsolve' }
+                    : {}),
+            })
         } finally {
             requestAbort.cleanup()
         }

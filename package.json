@@ -11,7 +11,7 @@
   },
   "jest": {
     "testMatch": [
-      "**/tests/**/*.js"
+      "**/tests/**/*.test.js"
     ],
     "verbose": true
   },

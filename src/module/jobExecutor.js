@@ -3,21 +3,44 @@ const { limitRequestTimeout } = require('./requestTimeout')
 const MODE_DISPATCH = Object.freeze({
     source: Object.freeze({
         endpoint: 'getSource',
+        requiresBrowser: true,
         formatResult: source => ({ source, code: 200 }),
     }),
     'turnstile-min': Object.freeze({
         endpoint: 'solveTurnstileMin',
+        requiresBrowser: true,
         formatResult: token => ({ token, code: 200 }),
     }),
     'turnstile-max': Object.freeze({
         endpoint: 'solveTurnstileMax',
+        requiresBrowser: true,
         formatResult: token => ({ token, code: 200 }),
     }),
     'waf-session': Object.freeze({
         endpoint: 'wafSession',
+        requiresBrowser: true,
         formatResult: ({ cookies, headers }) => ({ cookies, headers, code: 200 }),
     }),
 })
+
+// The native source engine fetches HTML without a browser, so it must not
+// acquire, or wait for, the shared browser. Its own deadline already covers
+// the caller's budget.
+const CFSOLVE_SOURCE_DISPATCH = Object.freeze({
+    endpoint: 'cfsolveSource',
+    requiresBrowser: false,
+    formatResult: result => ({ ...result, engine_used: 'cfsolve' }),
+})
+
+function resolveDispatch(jobData) {
+    if (jobData?.mode === 'source' && jobData?.engine === 'cfsolve') {
+        return CFSOLVE_SOURCE_DISPATCH
+    }
+    const mode = jobData?.mode
+    return typeof mode === 'string' && Object.hasOwn(MODE_DISPATCH, mode)
+        ? MODE_DISPATCH[mode]
+        : undefined
+}
 
 function serviceError(message, { code, statusCode, retryable, cause } = {}) {
     const error = cause === undefined
@@ -70,21 +93,22 @@ function unknownExecutionError(cause) {
     })
 }
 
-function createJobExecutor({ browserManager, browserTimeoutMs, endpoints }) {
-    async function execute(jobData, { signal, requestTimeoutMs } = {}) {
-        const mode = jobData?.mode
-        const dispatch = typeof mode === 'string' && Object.hasOwn(MODE_DISPATCH, mode)
-            ? MODE_DISPATCH[mode]
-            : undefined
-        if (!dispatch) throw unsupportedModeError(mode)
+function createJobExecutor({ browserManager, browserTimeoutMs, endpoints, metrics }) {
+    async function execute(jobData, { signal, requestId, requestTimeoutMs } = {}) {
+        const dispatch = resolveDispatch(jobData)
+        if (!dispatch) throw unsupportedModeError(jobData?.mode)
 
         try {
-            const browser = browserManager.getBrowser()
-            const result = await endpoints[dispatch.endpoint](jobData, {
-                browser,
+            const options = {
                 signal,
-                timeoutMs: limitRequestTimeout(browserTimeoutMs, requestTimeoutMs),
-            })
+                timeoutMs: dispatch.requiresBrowser
+                    ? limitRequestTimeout(browserTimeoutMs, requestTimeoutMs)
+                    : requestTimeoutMs,
+            }
+            if (dispatch.requiresBrowser) options.browser = browserManager.getBrowser()
+            if (requestId !== undefined) options.requestId = requestId
+            if (metrics !== undefined) options.metrics = metrics
+            const result = await endpoints[dispatch.endpoint](jobData, options)
             return dispatch.formatResult(result)
         } catch (error) {
             if (isClassifiedError(error)) throw error

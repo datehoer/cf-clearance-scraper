@@ -1,4 +1,4 @@
-const { createLocalRuntime } = require('../src/queue/inProcessRuntime')
+const { createLocalRuntime, DEFAULT_ENDPOINTS } = require('../src/queue/inProcessRuntime')
 const { createHealthState } = require('../src/module/healthState')
 
 function makeBrowserManager(overrides = {}) {
@@ -19,8 +19,9 @@ function makeConfig(overrides = {}) {
     }
 }
 
-function makeEndpoints(result = { source: '<html>', code: 200 }) {
+function makeEndpoints(result = '<html>') {
     return {
+        ...DEFAULT_ENDPOINTS,
         getSource: jest.fn(async () => result),
     }
 }
@@ -149,4 +150,70 @@ test('snapshot satisfies the health state readiness contract', async () => {
     expect(health.isStarted()).toBe(true)
     expect(health.isReady()).toBe(true)
     expect(health.snapshot().runtime.redis.connected).toBe(true)
+})
+
+test('runs the native cfsolve engine without acquiring a browser', async () => {
+    const path = require('node:path')
+    const previous = process.env.CFSOLVE_BIN
+    process.env.CFSOLVE_BIN = path.join(__dirname, 'fixtures', 'fakeCfsolve.js')
+    try {
+        const browserManager = makeBrowserManager({
+            getBrowser: jest.fn(() => { throw new Error('browser must not be used') }),
+        })
+        const runtime = createLocalRuntime({ config: makeConfig(), browserManager, metrics: {} })
+
+        const result = await runtime.producer.submit({
+            mode: 'source',
+            engine: 'cfsolve',
+            url: 'https://example.test/jobs',
+        })
+
+        expect(result).toMatchObject({
+            engine_used: 'cfsolve',
+            code: 200,
+            status: 200,
+            finalUrl: 'https://example.test/jobs',
+        })
+        expect(browserManager.getBrowser).not.toHaveBeenCalled()
+    } finally {
+        if (previous === undefined) delete process.env.CFSOLVE_BIN
+        else process.env.CFSOLVE_BIN = previous
+    }
+})
+
+test('falls back to the browser source path once when the native engine fails', async () => {
+    const path = require('node:path')
+    const previousBin = process.env.CFSOLVE_BIN
+    process.env.CFSOLVE_BIN = path.join(__dirname, 'fixtures', 'fakeCfsolveRejected.js')
+    const lines = []
+    try {
+        const endpoints = makeEndpoints('<html>browser</html>')
+        const runtime = createLocalRuntime({
+            config: makeConfig({ timeouts: { requestMs: 5000, sourceRequestMs: 5000 }, queue: { maxWaiting: 4 } }),
+            browserManager: makeBrowserManager(),
+            endpoints,
+            logger: { info: entry => lines.push(entry) },
+        })
+
+        const result = await runtime.producer.submit({
+            mode: 'source',
+            engine: 'cfsolve',
+            url: 'https://example.test/jobs',
+        })
+
+        expect(result).toMatchObject({
+            source: '<html>browser</html>',
+            engine_used: 'browser',
+            fallback: { from: 'cfsolve', to: 'browser', attempted: true,
+                error: { errorCode: 'CFSOLVE_REJECTED' } },
+        })
+        expect(endpoints.getSource).toHaveBeenCalledTimes(1)
+        expect(lines.map(entry => entry.event)).toEqual([
+            'cfsolve_fallback_started',
+            'cfsolve_fallback_finished',
+        ])
+    } finally {
+        if (previousBin === undefined) delete process.env.CFSOLVE_BIN
+        else process.env.CFSOLVE_BIN = previousBin
+    }
 })

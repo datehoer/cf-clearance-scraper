@@ -6,11 +6,15 @@ addFormats(ajv)
 
 const schema = {
     "type": "object",
-    "maxProperties": 6,
+    "maxProperties": 7,
     "properties": {
         "mode": {
             "type": "string",
             "enum": ["source", "turnstile-min", "turnstile-max", "waf-session"],
+        },
+        "engine": {
+            "type": "string",
+            "enum": ["browser", "cfsolve"],
         },
         "proxy": {
             "type": "object",
@@ -26,7 +30,7 @@ const schema = {
         "url": {
             "type": "string",
             "format": "uri",
-            "pattern": "^https?://",
+            "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://",
             "maxLength": 4096
         },
         "authToken": {
@@ -51,6 +55,31 @@ const schema = {
                 "required": ["mode"]
             },
             "then": { "required": ["siteKey"] }
+        },
+        {
+            // A native source request must be HTTPS without inline credentials:
+            // the solver never follows a non-TLS or credential-bearing transport.
+            "if": {
+                "required": ["engine"],
+                "properties": { "engine": { "const": "cfsolve" } }
+            },
+            "then": {
+                "properties": {
+                    "mode": { "const": "source" },
+                    "url": {
+                        "type": "string",
+                        "pattern": "^[Hh][Tt][Tt][Pp][Ss]://[^/?#@]+(?:[/?#]|$)"
+                    },
+                    "proxy": {
+                        "type": "object",
+                        "required": ["host", "port"],
+                        "properties": {
+                            "host": { "type": "string", "minLength": 1 },
+                            "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+                        }
+                    }
+                }
+            }
         }
     ],
     "additionalProperties": false

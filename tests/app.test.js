@@ -221,7 +221,16 @@ test.each([
     const response = await request(fixture.app)
         .post('/cf-clearance-scraper')
         .send({ url: 'https://example.com', mode: 'source' })
-        .expect(statusCode, { code: statusCode, message })
+        .expect(statusCode)
+
+    // The public error contract also reports the classified error code and
+    // retryability, so assert the documented fields instead of exact equality.
+    expect(response.body).toMatchObject({
+        code: statusCode,
+        message,
+        ...(code === undefined ? {} : { errorCode: code }),
+        retryable,
+    })
 
     if (statusCode === 429 && retryable) {
         expect(response.headers['retry-after']).toBe('1')
