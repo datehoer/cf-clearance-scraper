@@ -4,6 +4,7 @@ const { EventEmitter } = require('node:events')
 const request = require('supertest')
 
 const { createApp } = require('../src/app')
+const { createMetrics } = require('../src/module/metrics')
 const { main } = require('../src/index')
 const { installLifecycle: installDefaultLifecycle } = require('../src/module/lifecycle')
 
@@ -108,6 +109,26 @@ function close(server) {
         })
     })
 }
+
+test('passes the caller timeout as a submission option', async () => {
+    const fixture = createFixture()
+    const body = { mode: 'source', url: 'https://example.test' }
+    await request(fixture.app).post('/cf-clearance-scraper')
+        .set('X-Request-Timeout-Ms', '5000').send(body).expect(200)
+    expect(fixture.producer.submit).toHaveBeenCalledWith(body,
+        expect.objectContaining({ requestTimeoutMs: 5000 }))
+})
+
+test.each(['0', '-1', '1.5', '1e2', '9007199254740992', '12, 13'])(
+    'rejects invalid timeout header %s before submission', async value => {
+        const fixture = createFixture()
+        await request(fixture.app).post('/cf-clearance-scraper')
+            .set('X-Request-Timeout-Ms', value)
+            .send({ mode: 'source', url: 'https://example.test' })
+            .expect(400, { code: 400, message: 'Invalid X-Request-Timeout-Ms' })
+        expect(fixture.producer.submit).not.toHaveBeenCalled()
+    },
+)
 
 test('passes a generated requestId and AbortSignal only to producer.submit', async () => {
     const fixture = createFixture()
@@ -290,6 +311,21 @@ test('records the final HTTP status when the optional metrics hook exists', asyn
         mode: 'source',
         totalMs: expect.any(Number),
         outcome: 'success',
+    }))
+})
+
+test.each([404, 410])('counts HTTP %i separately from service failures', async statusCode => {
+    const metrics = createMetrics()
+    const fixture = createFixture({
+        metrics,
+        producer: { submit: jest.fn().mockResolvedValue({ code: statusCode }) },
+    })
+    await request(fixture.app).post('/cf-clearance-scraper')
+        .send({ mode: 'source', url: 'https://example.test' })
+        .expect(statusCode, { code: statusCode })
+    expect(metrics.render()).toContain('cfcs_requests_total{mode="source",outcome="not_found"} 1')
+    expect(fixture.logger.info).toHaveBeenCalledWith(expect.objectContaining({
+        event: 'http_request_completed', statusCode, outcome: 'not_found',
     }))
 })
 

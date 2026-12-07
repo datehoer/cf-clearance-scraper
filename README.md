@@ -358,6 +358,13 @@ Set `process.env.CLIENT_KEY` or `process.env.clientKey`. If set, the API returns
 ### How Do I Set The Timeout?
 Set `BROWSER_TIMEOUT_MS` in milliseconds. The legacy `timeOut` spelling remains supported. The default is `60000`.
 
+Callers can send their remaining budget in the optional `X-Request-Timeout-Ms`
+header. Use a positive whole number of milliseconds. In queue mode the service
+caps the job's deadline at the smaller of this value and `REQUEST_DEADLINE_MS`,
+including time spent waiting in the queue. In in-process mode it caps the
+browser task at the smaller of this value and `BROWSER_TIMEOUT_MS`. An invalid
+header returns HTTP 400 before work is submitted.
+
 ## Disclaimer of Liability
 
 This repository was created purely for testing and training purposes. The user is responsible for any prohibited liability that may arise from its use.

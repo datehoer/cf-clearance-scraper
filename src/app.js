@@ -6,6 +6,7 @@ const cors = require('cors')
 const express = require('express')
 
 const reqValidate = require('./module/reqValidate')
+const { isValidRequestTimeout } = require('./module/requestTimeout')
 
 const PUBLIC_STATUS_CODES = new Set([429, 503, 504, 500])
 const DEFAULT_PUBLIC_MESSAGES = Object.freeze({
@@ -71,6 +72,7 @@ function httpOutcome(statusCode, writableEnded = true) {
     if (statusCode >= 200 && statusCode < 400) return 'success'
     if (statusCode === 400) return 'bad_request'
     if (statusCode === 401) return 'unauthorized'
+    if (statusCode === 404 || statusCode === 410) return 'not_found'
     if (statusCode === 429) return 'rejected'
     if (statusCode === 503) return 'unavailable'
     if (statusCode === 504) return 'timeout'
@@ -298,6 +300,14 @@ function createApp({
             return
         }
 
+        const timeoutHeader = req.get('X-Request-Timeout-Ms')
+        const requestTimeoutMs = timeoutHeader === undefined ? undefined : Number(timeoutHeader)
+        if (timeoutHeader !== undefined && (!/^[0-9]+$/.test(timeoutHeader)
+            || !isValidRequestTimeout(requestTimeoutMs))) {
+            res.status(400).json({ code: 400, message: 'Invalid X-Request-Timeout-Ms' })
+            return
+        }
+
         const requestAbort = createRequestAbortController(req, res)
         let requestId
 
@@ -307,6 +317,7 @@ function createApp({
             const result = await producer.submit(data, {
                 signal: requestAbort.signal,
                 requestId,
+                ...(requestTimeoutMs === undefined ? {} : { requestTimeoutMs }),
             })
             if (requestAbort.signal.aborted) return
 

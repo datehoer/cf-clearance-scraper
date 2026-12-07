@@ -3,6 +3,7 @@ const OUTCOMES = Object.freeze([
     'success',
     'bad_request',
     'unauthorized',
+    'not_found',
     'rejected',
     'timeout',
     'aborted',

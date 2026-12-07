@@ -1,4 +1,5 @@
 const crypto = require('node:crypto')
+const { limitRequestTimeout } = require('../module/requestTimeout')
 
 const JOB_NAME = 'browser-job'
 const WAITING_LIKE_STATES = new Set(['waiting', 'prioritized', 'delayed'])
@@ -81,7 +82,7 @@ function createJobProducer({
         }
     }
 
-    async function submit(data, { signal, requestId = uuid() } = {}) {
+    async function submit(data, { signal, requestId = uuid(), requestTimeoutMs } = {}) {
         if (signal?.aborted) throw publicError('REQUEST_ABORTED')
 
         let accepting
@@ -93,7 +94,7 @@ function createJobProducer({
         if (!accepting) throw publicError('REDIS_UNAVAILABLE')
 
         const createdAt = clock.now()
-        const deadlineAt = createdAt + requestDeadlineMs
+        const deadlineAt = createdAt + limitRequestTimeout(requestDeadlineMs, requestTimeoutMs)
         let abortHandler = null
         let deadlineTimer = null
         let queueTimer = null

@@ -38,14 +38,14 @@ function createLocalRuntime({
     let paused = false
     let closed = false
 
-    async function submit(data, { signal } = {}) {
+    async function submit(data, { signal, requestTimeoutMs } = {}) {
         if (closed || paused) throw serviceError('SERVICE_UNAVAILABLE', 503, true)
         if (signal?.aborted) throw serviceError('REQUEST_ABORTED', 499, false)
         if (active >= maxConcurrent) throw serviceError('TOO_MANY_REQUESTS', 429, true)
 
         active += 1
         try {
-            const result = await executor.execute(data, { signal })
+            const result = await executor.execute(data, { signal, requestTimeoutMs })
             if (signal?.aborted) throw serviceError('REQUEST_ABORTED', 499, false)
             return result
         } finally {

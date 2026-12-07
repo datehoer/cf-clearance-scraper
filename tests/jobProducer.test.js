@@ -115,6 +115,20 @@ afterEach(() => {
     jest.useRealTimers()
 })
 
+test.each([[50, 50], [200000, 175000]])(
+    'caps the queued job and producer wait for a %i ms caller budget',
+    async (requestTimeoutMs, expectedMs) => {
+        const fixture = makeFixture()
+        const result = capturedError(fixture.submit({ mode: 'source' }, { requestTimeoutMs }))
+        await jest.advanceTimersByTimeAsync(0)
+        expect(fixture.queue.add.mock.calls[0][1].deadlineAt).toBe(1000 + expectedMs)
+        expect(fixture.job.waitUntilFinished).toHaveBeenCalledWith(fixture.queueEvents, expectedMs)
+        fixture.job.getState.mockResolvedValue('active')
+        await jest.advanceTimersByTimeAsync(expectedMs)
+        await expect(result).resolves.toMatchObject({ code: 'REQUEST_TIMEOUT', statusCode: 504 })
+    },
+)
+
 test('factory exposes a producer object with a submit method', () => {
     const producer = createJobProducer({
         queue: {},

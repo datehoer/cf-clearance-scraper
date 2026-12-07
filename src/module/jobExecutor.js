@@ -1,3 +1,5 @@
+const { limitRequestTimeout } = require('./requestTimeout')
+
 const MODE_DISPATCH = Object.freeze({
     source: Object.freeze({
         endpoint: 'getSource',
@@ -69,7 +71,7 @@ function unknownExecutionError(cause) {
 }
 
 function createJobExecutor({ browserManager, browserTimeoutMs, endpoints }) {
-    async function execute(jobData, { signal } = {}) {
+    async function execute(jobData, { signal, requestTimeoutMs } = {}) {
         const mode = jobData?.mode
         const dispatch = typeof mode === 'string' && Object.hasOwn(MODE_DISPATCH, mode)
             ? MODE_DISPATCH[mode]
@@ -81,7 +83,7 @@ function createJobExecutor({ browserManager, browserTimeoutMs, endpoints }) {
             const result = await endpoints[dispatch.endpoint](jobData, {
                 browser,
                 signal,
-                timeoutMs: browserTimeoutMs,
+                timeoutMs: limitRequestTimeout(browserTimeoutMs, requestTimeoutMs),
             })
             return dispatch.formatResult(result)
         } catch (error) {

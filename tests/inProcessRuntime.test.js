@@ -56,6 +56,16 @@ test('returns the executor result and caps concurrency at BROWSER_LIMIT', async 
     })
 })
 
+test.each([[30, 30], [2000, 1000]])(
+    'caps the in-process timeout for a %i ms caller budget', async (requestTimeoutMs, expectedMs) => {
+        const endpoints = makeEndpoints()
+        const runtime = createLocalRuntime({ config: makeConfig(), browserManager: makeBrowserManager(), endpoints })
+        await runtime.producer.submit({ mode: 'source' }, { requestTimeoutMs })
+        expect(endpoints.getSource).toHaveBeenCalledWith({ mode: 'source' },
+            expect.objectContaining({ timeoutMs: expectedMs }))
+    },
+)
+
 test('rejects unsupported modes through the shared executor classification', async () => {
     const runtime = createLocalRuntime({
         config: makeConfig(),
