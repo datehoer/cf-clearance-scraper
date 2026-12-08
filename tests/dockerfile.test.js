@@ -130,8 +130,7 @@ test('uses only the approved distributed runtime environment variables in Compos
 test('documents distributed operations while retaining the public API examples and disclaimer', () => {
     expect(readme).toContain('combined API and Worker')
     expect(readme).toContain('Redis DB 5')
-    expect(readme).toContain('replicas × `WORKER_CONCURRENCY`')
-    expect(readme).toContain('3 replicas × `WORKER_CONCURRENCY=1` = 3 concurrent jobs')
+    expect(readme).toContain('instances × WORKER_CONCURRENCY')
     expect(readme).not.toContain('3 replicas × 6 workers = 18')
     expect(readme).toContain('`/startupz`')
     expect(readme).toContain('`/readyz`')
@@ -152,16 +151,17 @@ test('documents distributed operations while retaining the public API examples a
     expect(readme).not.toContain(['process', 'env', 'timeOut'].join('.'))
 })
 
-test('documents the current GitOps topology and timeout boundaries', () => {
+test('documents the deployment contract and timeout boundaries', () => {
     expect(readme).not.toContain('This repo will no longer receive updates')
-    expect(readme).toContain('teams/crawler/prod-core/cf-clearance-scraper-prod.yaml')
-    expect(readme).toContain('Deployment replicas and HPA min/max together')
-    expect(readme).toContain('parent and child Argo CD Applications use automated sync')
+    expect(readme).toContain('global browser capacity = instances × WORKER_CONCURRENCY')
     expect(readme).toContain('185 seconds')
     expect(readme).toContain('separate inbound request-receive guard')
     expect(readme).not.toContain('110 + 60 < 175 < 185 < 200')
     expect(readme).toContain('Redis high-water admission can reject new requests with 503 even while `/readyz` remains 200')
-    expect(readme).not.toContain('Supply `QUEUE_ENCRYPTION_KEY`, `CLIENT_KEY`, and `AUTH_TOKEN` from Kubernetes Secrets')
+    // Deployment-specific manifests and orchestration tooling are intentionally
+    // not part of this repository's documentation.
+    expect(readme).not.toContain('Argo CD')
+    expect(readme).not.toContain('jobright')
 })
 
 test('documents the complete browser environment surface', () => {

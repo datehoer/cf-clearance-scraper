@@ -17,24 +17,24 @@ Cloudflare protection checks both cookies and request headers. Use the request s
 
 ## Distributed Architecture
 
-Every replica is a combined API and Worker Pod: it accepts the synchronous HTTP API, runs a dispatcher over two BullMQ queues with shared configurable concurrency, and owns one Camoufox Firefox process.
+Each instance is a combined API and Worker: it accepts the synchronous HTTP API, runs a dispatcher over two BullMQ queues with shared configurable concurrency, and owns one Camoufox Firefox process.
 
 ```mermaid
 flowchart LR
-    client[Client] --> ingress[Ingress / Service]
-    ingress --> podA[Pod A<br/>API + Worker + Camoufox Firefox]
-    ingress --> podB[Pod B<br/>API + Worker + Camoufox Firefox]
-    ingress --> podC[Pod C<br/>API + Worker + Camoufox Firefox]
-    podA <--> redis[(Redis DB 5<br/>BullMQ + encrypted results)]
-    podB <--> redis
-    podC <--> redis
+    client[Client] --> lb[Load balancer / reverse proxy]
+    lb --> a[Instance A<br/>API + Worker + Camoufox Firefox]
+    lb --> b[Instance B<br/>API + Worker + Camoufox Firefox]
+    lb --> c[Instance C<br/>API + Worker + Camoufox Firefox]
+    a <--> redis[(Redis DB 5<br/>BullMQ + encrypted results)]
+    b <--> redis
+    c <--> redis
 ```
 
-Ingress and the Kubernetes Service distribute HTTP connections. The API Pod that receives a request removes request-only credentials, encrypts the payload with AES-256-GCM, and enqueues it in BullMQ. A Worker in any replica can run the browser job. The result is gzip-compressed, encrypted, stored in Redis, consumed once by the originating API Pod, and returned on the same synchronous HTTP connection. Sticky sessions and a separate asynchronous result API are not required.
+A load balancer or reverse proxy distributes HTTP connections. The instance that receives a request removes request-only credentials, encrypts the payload with AES-256-GCM, and enqueues it in BullMQ. A worker in any instance can run the browser job. The result is gzip-compressed, encrypted, stored in Redis, consumed once by the originating instance, and returned on the same synchronous HTTP connection. Sticky sessions and a separate asynchronous result API are not required.
 
-The distributed runtime is opt-in and requires Redis: when it is enabled, every replica must use the same Redis DB, queue prefix, queue name, and encryption key. This is what lets Kubernetes distribute incoming HTTP requests across Pods without pinning work to the Pod that accepted the request. See [Single-process mode](#single-process-mode-no-redis) for running without Redis.
+The distributed runtime is opt-in and requires Redis: when it is enabled, every replica must use the same Redis DB, queue prefix, queue name, and encryption key. This is what lets a load balancer distribute incoming HTTP requests without pinning work to the instance that accepted the request. See [Single-process mode](#single-process-mode-no-redis) for running without Redis.
 
-Execution has at-least-once semantics. A Worker crash can cause BullMQ to recover and execute a stalled job again, so callers must tolerate a failed in-flight HTTP request and retry when appropriate. Exactly-once execution is not guaranteed.
+Execution has at-least-once semantics. A worker crash can cause BullMQ to recover and execute a stalled job again, so callers must tolerate a failed in-flight HTTP request and retry when appropriate. Exactly-once execution is not guaranteed.
 
 Accepted requests receive an `X-Request-ID` response header. The same value is used as the BullMQ job ID and appears in the structured `job_enqueued`, `worker_job_started`, `worker_job_completed`, `queue_request_completed`, and `http_request_completed` events. If the enqueue event and Worker events carry different `pod` values, the job was handed off across replicas.
 
@@ -144,20 +144,19 @@ curl -fsS http://localhost:3000/health
 
 ## Production Deployment
 
-Run one Node process per container. Each Pod runs both API and Worker
-responsibilities; do not split them into separate Deployments. Start Camoufox at
-`WORKER_CONCURRENCY=1` and `BROWSER_RECYCLE_MAX_JOBS=10`, the guarded profile used
-in the replay. With three replicas this is **3 replicas × `WORKER_CONCURRENCY=1` = 3 concurrent jobs**.
-The capacity formula is:
+Run one Node process per container. A container serves the HTTP API and runs the
+browser dispatcher in the same process; do not split them. Start with
+`WORKER_CONCURRENCY=1` and `BROWSER_RECYCLE_MAX_JOBS=10`, then raise concurrency
+only after measuring that profile under load:
 
 ```text
-global browser capacity = replicas × `WORKER_CONCURRENCY`
+global browser capacity = instances × WORKER_CONCURRENCY
 ```
 
-The local Compose profile enforces 0.8 CPU cores, 2 GiB memory, no additional swap,
-384 tasks and 256 MiB shared memory. Apply explicit container resource limits and
-monitor container/cgroup memory, including Firefox children, when preparing a
-production rollout. Node heap metrics alone do not measure browser memory.
+The Compose profile enforces 0.8 CPU cores, 2 GiB memory, no additional swap,
+384 tasks and 256 MiB shared memory. Apply explicit resource limits in your own
+orchestrator and monitor container/cgroup memory, including Firefox children,
+when preparing a rollout. Node heap metrics alone do not measure browser memory.
 
 In containers with a finite cgroup v2 memory limit, the worker checks total
 container memory every 500 ms. At 85% of the limit it stops fetching jobs and
@@ -175,16 +174,22 @@ that browser's detached operations and logs `browser_operations_retired`.
 A leftover JavaScript Promise then cannot block the replacement browser. A
 browser close which itself fails or exceeds its deadline still requests process
 recovery. See the [Playwright browser close contract](https://playwright.dev/docs/api/class-browser#browser-close).
-Existing GitOps environment overrides can retain the old six-context profile;
-review those overrides before any approved Camoufox deployment. Increase
-concurrency only after measuring that profile under load. Change the Deployment replicas and HPA min/max together
-when scaling horizontally so the HPA does not undo the desired replica count.
 
-All replicas must point to the same Redis host, port, DB 5, queue prefix, queue name, and `QUEUE_ENCRYPTION_KEY`. At runtime these are environment variables: Kubernetes may provide them with a plain `value` or a `secretKeyRef`; the application does not distinguish between the two. `QUEUE_ENCRYPTION_KEY` is required, while `CLIENT_KEY` and `AUTH_TOKEN` are optional. If either optional credential is enabled, use the same value on every replica. Do not copy real production values into this README or command examples. Rotating the queue key requires draining existing jobs and results because old ciphertext cannot be read with a new key.
+When running the distributed queue, every instance must point to the same Redis
+host, port, DB 5, queue prefix, queue name, and `QUEUE_ENCRYPTION_KEY`.
+`QUEUE_ENCRYPTION_KEY` is required, while `CLIENT_KEY` and `AUTH_TOKEN` are
+optional; if either credential is enabled, use the same value everywhere. Do not
+copy real production values into this README or command examples. Rotating the
+queue key requires draining existing jobs and results because old ciphertext
+cannot be read with a new key.
 
-Production uses three replicas, a rolling strategy with `maxUnavailable: 0` and `maxSurge: 1`, topology spread across nodes, and a PDB with `maxUnavailable: 1`. The chart spends the first 30 seconds in its `preStop` hook before delivering `SIGTERM`, and the application then reserves up to 270 seconds for shutdown, so `315 = 30 + 270 + 15` gives the Kubernetes termination grace period a 15-second margin. Use a memory-backed `/dev/shm` volume (256 MiB in the guarded local profile) and keep the Ingress read/send timeout at 270 seconds. Local Compose keeps a 280-second `stop_grace_period` because it does not run the Kubernetes `preStop` hook.
-
-The deployment source of truth is [`teams/crawler/prod-core/cf-clearance-scraper-prod.yaml`](https://github.com/jobright-ai/kubernetes/blob/main/teams/crawler/prod-core/cf-clearance-scraper-prod.yaml) in `jobright-ai/kubernetes`. In steady state, the parent and child Argo CD Applications use automated sync, so merging a GitOps image or configuration change is a deployment action. Build and verify the immutable application image first, then update both the image-updater tag and `deployment.image.tag` in the same reviewed GitOps change.
+Rolling restarts are safe but should be planned: a new worker can start consuming
+before an old one finishes, and source jobs live in their own queue, so complete
+the rollout in one change. Keep at least the application's 270-second shutdown
+budget in the container stop timeout; Compose uses a 280-second
+`stop_grace_period`, and a graceful stop needs a memory-backed `/dev/shm`
+(256 MiB in the guarded profile) as well as a proxy/ingress read timeout that is
+not shorter than the response budget.
 
 ### Redis Requirements
 
@@ -207,14 +212,14 @@ The browser work and outer response budgets must stay ordered:
 
 The execution constraint is `110 + 120 < 250`, and the 270-second Ingress budget remains outside the application deadline. Cleanup gets a separate 10-second bound so an expired browser operation cannot leave an unbounded close promise behind; a cleanup timeout drains the local Worker and recycles Camoufox Firefox before work resumes. Node's `server.requestTimeout=185000` is a separate inbound request-receive guard, not another response deadline. Every queue wait, retry, and browser execution remains bounded by the absolute 250-second request deadline.
 
-### Kubernetes Probes
+### Health Probes
 
 Use the dedicated probe endpoints, not `/health`:
 
 | Endpoint | Probe | Success condition |
 |---|---|---|
 | `/startupz` | startup | HTTP is listening and Redis, Queue, QueueEvents, and Worker have started |
-| `/readyz` | readiness | Startup conditions hold, runtime components are ready, and the Pod is not draining |
+| `/readyz` | readiness | Startup conditions hold, runtime components are ready, and the instance is not draining |
 | `/livez` | liveness | The Node process is alive |
 
 `/startupz` and `/readyz` return 503 until their conditions are met. `/readyz` also returns 503 during graceful shutdown so the Service stops routing new requests before the Worker is closed. Redis high-water admission can reject new requests with 503 even while `/readyz` remains 200: readiness requires Redis connectivity, but intentionally does not use the memory admission flag. `/health` always returns 200 with a diagnostic snapshot, even when a dependency is unavailable, so it is not a traffic-control probe.
@@ -235,22 +240,22 @@ Firefox is starting or recycling.
 
 ### Metrics
 
-Prometheus metrics are exposed at `/metrics`. The most useful families and their multi-Pod aggregation are:
+Prometheus metrics are exposed at `/metrics`. When several instances run, the most useful families and their cross-instance aggregation are:
 
 | Metric | Recommended view |
 |---|---|
-| `cf_clearance_scraper_queue_waiting_jobs` | `max` across Pods; global Redis queue depth |
-| `cf_clearance_scraper_queue_delayed_jobs` | `max` across Pods; global delayed jobs |
-| `cf_clearance_scraper_queue_oldest_wait_seconds` | `max` across Pods |
-| `cf_clearance_scraper_redis_memory_ratio` | `max` across Pods; every replica observes the same Redis instance |
-| `cf_clearance_scraper_worker_active_jobs` | `sum` for global active browser work; retain `pod` for balance analysis |
+| `cf_clearance_scraper_queue_waiting_jobs` | `max` across instances; global Redis queue depth |
+| `cf_clearance_scraper_queue_delayed_jobs` | `max` across instances; global delayed jobs |
+| `cf_clearance_scraper_queue_oldest_wait_seconds` | `max` across instances |
+| `cf_clearance_scraper_redis_memory_ratio` | `max` across instances; every replica observes the same Redis instance |
+| `cf_clearance_scraper_worker_active_jobs` | `sum` for global active browser work; keep the `pod` label for balance analysis |
 | `cf_clearance_scraper_http_requests_in_flight` | `sum` for current synchronous requests |
-| `cf_clearance_scraper_browser_ready` | compare the per-Pod values with the desired replica count |
+| `cf_clearance_scraper_browser_ready` | compare the per-instance values with the desired instance count |
 | `cf_clearance_scraper_http_requests_total` | `sum(rate(...))` or `sum(increase(...))` by `outcome` |
-| `cf_clearance_scraper_jobs_completed_total` / `cf_clearance_scraper_jobs_failed_total` / `cf_clearance_scraper_jobs_stalled_total` | `sum(rate(...))` or `sum(increase(...))`, optionally by Pod and attempt |
+| `cf_clearance_scraper_jobs_completed_total` / `cf_clearance_scraper_jobs_failed_total` / `cf_clearance_scraper_jobs_stalled_total` | `sum(rate(...))` or `sum(increase(...))`, optionally by `pod` and attempt |
 | `cf_clearance_scraper_browser_restarts_total` / `cf_clearance_scraper_redis_connection_errors_total` | `sum(increase(...))` over the incident window |
-| `cf_clearance_scraper_process_resident_memory_bytes` / `cf_clearance_scraper_nodejs_heap_size_used_bytes` / `cf_clearance_scraper_nodejs_external_memory_bytes` | retain `pod`; distinguish Node heap growth from total RSS |
-| `cf_clearance_scraper_browser_contexts` / `cf_clearance_scraper_browser_pages` / `cf_clearance_scraper_browser_targets` / `cf_clearance_scraper_browser_disconnect_listeners` | retain `pod`; these should return to the browser-generation baseline after work drains |
+| `cf_clearance_scraper_process_resident_memory_bytes` / `cf_clearance_scraper_nodejs_heap_size_used_bytes` / `cf_clearance_scraper_nodejs_external_memory_bytes` | keep the `pod` label; distinguish Node heap growth from total RSS |
+| `cf_clearance_scraper_browser_contexts` / `cf_clearance_scraper_browser_pages` / `cf_clearance_scraper_browser_targets` / `cf_clearance_scraper_browser_disconnect_listeners` | keep the `pod` label; these should return to the browser-generation baseline after work drains |
 | `cf_clearance_scraper_browser_pending_cleanups` / `cf_clearance_scraper_browser_pending_operations` / `cf_clearance_scraper_browser_cleanup_total` | pending resources, request operations that outlived their deadline, and bounded cleanup outcomes |
 | `cf_clearance_scraper_browser_generation` / `cf_clearance_scraper_browser_jobs_since_restart` / `cf_clearance_scraper_browser_recycles_total` | correlate memory with controlled Camoufox Firefox recycling |
 | `cf_clearance_scraper_queue_wait_seconds` / `cf_clearance_scraper_job_execution_seconds` / `cf_clearance_scraper_request_duration_seconds` | histogram p95/p99 from the `_bucket` series |
@@ -262,8 +267,6 @@ Prometheus metrics are exposed at `/metrics`. The most useful families and their
 | `cf_clearance_scraper_token_activity_total` | SDK response/407 counts, request failures, clicks, solver/page errors and widget callbacks by bounded `event`; counts events, not distinct requests |
 | `cf_clearance_scraper_token_widget_error_attempts_total` | attempts reporting a widget error, grouped by last observed code (`300010`, `300030`, `600010`, or `other`); exact other codes remain in logs |
 | `cf_clearance_scraper_container_memory_used_bytes` / `cf_clearance_scraper_container_memory_limit_bytes` | whole-container cgroup v2 memory, including Firefox and Xvfb; starts at zero until a finite sample is available and retains its last sample if a later read or scrape-time collection fails |
-
-The importable [Grafana dashboard](docs/cf-clearance-scraper-grafana-dashboard.json) contains the standard queue, browser, request, result, and Redis views. The [distributed rollout and rollback runbook](docs/distributed-rollout-runbook.md) contains deeper acceptance and rollback checks, but release-specific sync and credential-source instructions must always be checked against the current GitOps manifest linked above.
 
 Token attempt success means the endpoint returned a token and its cleanup succeeded;
 it does not prove result persistence, final HTTP delivery, or provider authentication.
@@ -281,27 +284,26 @@ The first attempt's `queue_wait_seconds` measures initial wait; later attempts
 measure elapsed time since the original enqueue, including earlier execution and
 backoff. Filter `attempt="1"` when diagnosing initial queue saturation.
 
-Example PromQL (Mimir tenant `cloud`; select the intended app):
+Example PromQL (select the label your deployment uses):
 
 ```promql
-sum by (mode, attempt, stage, script_status) (rate(cf_clearance_scraper_token_attempts_total{app="cf-clearance-scraper-prod",outcome="failure"}[5m]))
-histogram_quantile(0.95, sum by (le, mode, attempt, stage) (rate(cf_clearance_scraper_token_stage_duration_seconds_bucket{app="cf-clearance-scraper-prod"}[5m])))
-sum by (mode, event) (rate(cf_clearance_scraper_token_activity_total{app="cf-clearance-scraper-prod",event=~"script_responses|script_407_responses|widget_errors|widget_timeouts"}[5m]))
+sum by (mode, attempt, stage, script_status) (rate(cf_clearance_scraper_token_attempts_total{outcome="failure"}[5m]))
+histogram_quantile(0.95, sum by (le, mode, attempt, stage) (rate(cf_clearance_scraper_token_stage_duration_seconds_bucket[5m])))
+sum by (mode, event) (rate(cf_clearance_scraper_token_activity_total{event=~"script_responses|script_407_responses|widget_errors|widget_timeouts"}[5m]))
 ```
 
 Metrics use bounded labels without hostnames, URLs, IDs, proxy sessions or tokens.
-For a specific target such as JobDiva, filter the sanitized `urlHostname` in Loki.
 
 ### Structured Logs
 
 Application events are structured JSON and deliberately omit request payloads, proxy credentials, client keys, encryption keys, and scraped results. Camoufox Firefox's launcher can also emit plain-text diagnostics. Use `requestId`/`jobId` to follow one request across Pods:
 
 ```text
-API Pod:    job_enqueued -> queue_request_completed -> http_request_completed
-Worker Pod: worker_job_started -> worker_job_completed
+API instance:    job_enqueued -> queue_request_completed -> http_request_completed
+Worker instance: worker_job_started -> worker_job_completed
 ```
 
-The API and Worker Pod names may differ; that is expected and proves the Redis-backed handoff is operating. Treat `worker_job_failed`, `http_request_failed`, `jobs_stalled_total`, browser reconnects, Redis connection errors, and sustained queue age as actionable signals.
+The API and Worker instance names may differ; that is expected and proves the Redis-backed handoff is operating. Treat `worker_job_failed`, `http_request_failed`, `jobs_stalled_total`, browser reconnects, Redis connection errors, and sustained queue age as actionable signals.
 
 `worker_retry_budget` records `stage`, `decision`, `remainingBudgetMs` and
 `requiredBudgetMs`. A retry must fit one configured browser execution plus cleanup;
@@ -324,13 +326,13 @@ and 407 counts across the attempt. `browser_memory_pressure` includes whole-cont
 limit, recycle reason and browser generation. Tokens, page contents, request IDs
 and URLs are never Prometheus labels; token values and proxy credentials are not logged.
 
-Example Loki queries (tenant `cloud`; use the actual application label):
+Example LogQL queries (use the label your deployment attaches):
 
 ```logql
-{app="cf-clearance-scraper-prod"} | json | event="worker_retry_budget" | decision="rejected"
-{app="cf-clearance-scraper-prod"} | json | event="token_execution_finished" | stage!="completed"
-{app="cf-clearance-scraper-prod"} | json | event="browser_memory_pressure"
-{app="cf-clearance-scraper-prod"} | json | requestId="<request-id>"
+{app="cf-clearance-scraper"} | json | event="worker_retry_budget" | decision="rejected"
+{app="cf-clearance-scraper"} | json | event="token_execution_finished" | stage!="completed"
+{app="cf-clearance-scraper"} | json | event="browser_memory_pressure"
+{app="cf-clearance-scraper"} | json | requestId="<request-id>"
 ```
 
 For a caller with a 160-second read timeout, a local candidate is
@@ -398,10 +400,10 @@ The table below lists the project's supported runtime configuration variables. T
 | `QUEUE_PREFIX` | `cfcs` | BullMQ key prefix shared by every replica |
 | `QUEUE_NAME` | `cf-clearance-scraper-v1` | BullMQ queue name; must not contain `:` |
 | `BROWSER_LIMIT` | `4` | Concurrent browser jobs in single-process mode |
-| `WORKER_CONCURRENCY` | `1` | Concurrent browser jobs per Pod across both queues |
+| `WORKER_CONCURRENCY` | `1` | Concurrent browser jobs per instance across both queues |
 | `SOURCE_RESERVED_SLOTS` | `1` (`0` at concurrency one) | Source reservation; remaining slots protect token/WAF work, and idle slots can be borrowed |
-| `VM_WORKER_CONCURRENCY` | `2` | Concurrent VM solver child processes per Pod, independently bounded from browser work |
-| `CFSOLVE_WORKER_CONCURRENCY` | `1` | Concurrent native Cloudflare source jobs per Pod, separate from AWS VM and browser work |
+| `VM_WORKER_CONCURRENCY` | `2` | Concurrent VM solver child processes per instance, independently bounded from browser work |
+| `CFSOLVE_WORKER_CONCURRENCY` | `1` | Concurrent native Cloudflare source jobs per instance, separate from AWS VM and browser work |
 | `CFSOLVE_BIN` | `/opt/cfsolve/cfsolve-source` | Absolute native runner path; override for local builds |
 | `CFSOLVE_PROFILE` | `/opt/cfsolve/profiles/safari-26-ios.json` | Absolute bundled profile path, with its referenced answer files |
 | `QUEUE_MAX_WAITING` | `100` | Soft global limit for waiting jobs |
@@ -432,7 +434,7 @@ The timeout values are validated at startup: `QUEUE_WAIT_TIMEOUT_MS + BROWSER_TI
 
 ## Browser Startup Notes
 
-For Kubernetes deployments that solve Cloudflare Turnstile or WAF flows, run Camoufox Firefox as a headed browser under Xvfb:
+To solve Cloudflare Turnstile or WAF flows, run Camoufox Firefox as a headed browser under Xvfb:
 
 ```bash
 BROWSER_HEADLESS=false
@@ -648,14 +650,11 @@ underscores, or hyphens. Omitting it preserves the existing render behavior.
 The URL must use the widget's page origin, rather than the API endpoint that will
 receive the token. The response remains `{ "token": "...", "code": 200 }`.
 
-For JobDiva, the current portal widget uses `action: "portal"`. A token alone is
-insufficient: `auth/a` also requires a `fingerprint` header. Keep the same
-fingerprint and Turnstile token on subsequent API requests, together with the
-returned auth `token` and `portalID`. The token response is separate from a
-`source` response; callers must attach it to their API request instead of
-attempting to parse it as page HTML. See the
-[bounded JobDiva validation](docs/jobdiva-turnstile-validation-20261028.md) for
-tested behavior and remaining crawler integration work.
+A token alone may not be enough for the target site: providers often bind it to
+page context, a fingerprint header, or a session value. Keep the same fingerprint
+and token on the follow-up request, and remember that the token response is
+separate from a `source` response — callers attach it to their own API request
+instead of parsing it as page HTML.
 
 ```bash
 curl -sS -X POST "http://localhost:3000/cf-clearance-scraper" \
@@ -690,11 +689,11 @@ curl -sS -X POST "http://localhost:3000/cf-clearance-scraper" \
 
 ### Does It Open A New Browser On Every Request?
 
-No. Each Pod owns one Camoufox Firefox process. A fresh isolated browser context is created for each job and closed when the job finishes.
+No. Each instance owns one Camoufox Firefox process. A fresh isolated browser context is created for each job and closed when the job finishes.
 
 ### How Do I Change Concurrency?
 
-Set `WORKER_CONCURRENCY` to the safe number of browser contexts per Pod. For horizontal scale, update the Deployment replica count and HPA min/max together in GitOps. Total capacity is their product.
+Set `WORKER_CONCURRENCY` to the safe number of browser contexts per instance. For horizontal scale, raise the instance count; total capacity is their product.
 
 ### How Do I Add Authentication To The API?
 

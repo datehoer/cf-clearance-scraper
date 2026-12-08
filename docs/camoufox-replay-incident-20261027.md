@@ -70,10 +70,9 @@ resource use to decide whether to expand. Keep the saved sample and result
 files unchanged. Production merge, deployment and restart still require the
 user’s explicit authorization.
 
-Original command evidence:
-`/home/jobright/.codex/sessions/2026/10/27/rollout-2026-10-27T00-45-57-01a17ad2-2e61-7083-b0fd-2b3fbb96e07b.jsonl`,
-tool calls at 04:30:31.046Z and 04:39:03.722Z. This document deliberately
-omits local credentials, proxy values, request payloads and page HTML.
+Original command evidence: the recorded agent session transcript for that
+incident, tool calls at 04:30:31.046Z and 04:39:03.722Z. This document
+deliberately omits local credentials, proxy values, request payloads and page HTML.
 
 ## Guarded continuation completed
 
