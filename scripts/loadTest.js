@@ -6,7 +6,7 @@ const ALLOWED_MODES = new Set([
     'turnstile-max',
     'waf-session',
 ])
-const DEFAULT_REQUEST_TIMEOUT_MS = 200000
+const DEFAULT_REQUEST_TIMEOUT_MS = 260000
 
 function positiveInteger(value, name) {
     if (!Number.isInteger(value) || value < 1) {

@@ -31,10 +31,7 @@ function createCfsolveProducer({ nativeProducer, browserProducer, requestDeadlin
             const { engine: _engine, ...browserData } = data
             try {
                 const result = await browserProducer.submit(browserData, { ...options, requestTimeoutMs: remaining })
-                // The browser path may or may not report where it finally landed.
-                // Validate the redirect target whenever it does, so a recovery can
-                // never hand back a non-HTTPS or credential-bearing final URL.
-                if (typeof result?.finalUrl === 'string' && !allowedTarget(result.finalUrl)) {
+                if (!allowedTarget(result?.finalUrl)) {
                     throw cfsolveError('CFSOLVE_REDIRECT', { stage: 'final_validation' })
                 }
                 log('cfsolve_fallback_finished', options, native, 'success')

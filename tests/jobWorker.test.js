@@ -1,5 +1,6 @@
 const { UnrecoverableError } = require('bullmq')
 const { createJobProcessor } = require('../src/queue/jobWorker')
+const { createResultStore } = require('../src/queue/resultStore')
 
 function deferred() {
     let resolve
@@ -51,6 +52,9 @@ function makeFixture(overrides = {}) {
         prefix: 'cfcs',
         clock,
         cancelPollMs: 25,
+        browserTimeoutMs: overrides.browserTimeoutMs,
+        browserCleanupTimeoutMs: overrides.browserCleanupTimeoutMs,
+        backoffMs: overrides.backoffMs,
         metrics,
         logger,
     })
@@ -88,6 +92,51 @@ afterEach(() => {
     jest.useRealTimers()
 })
 
+test.each([
+    [30000, false],
+    [71000, true],
+])('admits a retry only when execution, cleanup and backoff fit in %i ms', async (remainingMs, allowed) => {
+    const failure = Object.assign(new Error('BROWSER_TIMEOUT'), {
+        code: 'BROWSER_TIMEOUT', statusCode: 504, retryable: true,
+    })
+    const metrics = { retryBudget: jest.fn(), jobFailed: jest.fn() }
+    const fixture = makeFixture({ browserTimeoutMs: 60000, browserCleanupTimeoutMs: 10000,
+        backoffMs: 10, metrics, clock: { now: () => 150000 - remainingMs },
+        executor: { execute: jest.fn().mockRejectedValue(failure) } })
+    const job = { ...makeJob({ deadlineAt: 150000 }), opts: {
+        attempts: 2, backoff: { type: 'exponential', delay: 1000 },
+    } }
+    const result = await fixture.processor(job).catch(error => error)
+    expect(result).toBeInstanceOf(allowed ? Error : UnrecoverableError)
+    expect(result.code).toBe(allowed ? 'BROWSER_TIMEOUT' : 'RETRY_BUDGET_EXHAUSTED')
+    expect(metrics.retryBudget).toHaveBeenCalledWith(expect.objectContaining({
+        stage: 'after_failure', decision: allowed ? 'allowed' : 'rejected',
+        remainingBudgetMs: remainingMs, requiredBudgetMs: 71000,
+    }))
+    expect(metrics.jobFailed).toHaveBeenCalledWith({ mode: 'source', attempt: 1, errorCode: 'BROWSER_TIMEOUT' })
+    expect(fixture.resultStore.put).not.toHaveBeenCalled()
+})
+
+test.each([[69999, false], [70000, true]])('rechecks %i ms remaining after a retry waits in the queue', async (remainingMs, allowed) => {
+    const metrics = { retryBudget: jest.fn() }
+    const fixture = makeFixture({ browserTimeoutMs: 60000, browserCleanupTimeoutMs: 10000,
+        metrics, clock: { now: () => 150000 - remainingMs } })
+    const job = { ...makeJob({ deadlineAt: 150000 }), attemptsMade: 1 }
+    if (allowed) {
+        await expect(fixture.processor(job)).resolves.toEqual({ resultKey: 'cfcs:result:job-1' })
+    } else {
+        await expect(fixture.processor(job)).rejects.toMatchObject({
+            code: 'RETRY_BUDGET_EXHAUSTED', retryable: false,
+        })
+        expect(fixture.executor.execute).not.toHaveBeenCalled()
+        expect(fixture.resultStore.put).not.toHaveBeenCalled()
+    }
+    expect(metrics.retryBudget).toHaveBeenCalledWith(expect.objectContaining({
+        stage: 'before_execution', decision: allowed ? 'allowed' : 'rejected',
+        requiredBudgetMs: 70000,
+    }))
+})
+
 test('decodes, executes with an AbortSignal, stores the result, and returns only result metadata', async () => {
     const fixture = makeFixture()
 
@@ -98,7 +147,7 @@ test('decodes, executes with an AbortSignal, stores the result, and returns only
     expect(fixture.codec.decodePayload).toHaveBeenCalledWith({ encrypted: 'payload' })
     expect(fixture.executor.execute).toHaveBeenCalledWith(
         { mode: 'source', url: 'https://example.com' },
-        { signal: expect.any(AbortSignal) },
+        { signal: expect.any(AbortSignal), requestId: 'request-1', jobId: 'job-1', attempt: 1 },
     )
     expect(fixture.resultStore.put).toHaveBeenCalledWith(
         'job-1',
@@ -711,6 +760,40 @@ test('keeps retryable failures as the original error', async () => {
     expect(jest.getTimerCount()).toBe(0)
 })
 
+test('keeps a Redis result-persistence failure safe and retryable for BullMQ', async () => {
+    jest.useFakeTimers()
+    const redisFailure = new Error(
+        'SET redis://user:secret@redis.internal:6379/5 failed',
+    )
+    const resultStore = createResultStore({
+        redis: {
+            set: jest.fn().mockRejectedValue(redisFailure),
+            del: jest.fn().mockResolvedValue(0),
+        },
+        codec: {
+            encodeResult: jest.fn().mockResolvedValue({ version: 1, data: 'encrypted' }),
+        },
+        prefix: 'cfcs',
+        ttlSeconds: 60,
+    })
+    const fixture = makeFixture({ resultStore })
+
+    const error = await fixture.processor(makeJob()).catch(caught => caught)
+
+    expect(error).toBeInstanceOf(Error)
+    expect(error).not.toBeInstanceOf(UnrecoverableError)
+    expect(error).toMatchObject({
+        message: 'REDIS_UNAVAILABLE',
+        code: 'REDIS_UNAVAILABLE',
+        statusCode: 503,
+        retryable: true,
+    })
+    expect(error).not.toBe(redisFailure)
+    expect(error.cause).toBeUndefined()
+    expect(JSON.stringify(fixture.logger.error.mock.calls)).not.toContain('secret')
+    expect(jest.getTimerCount()).toBe(0)
+})
+
 test('observes transient cancellation lookup failures and continues processing', async () => {
     jest.useFakeTimers()
     jest.setSystemTime(1000)
@@ -755,4 +838,21 @@ test.each([
 
     await expect(fixture.processor(makeJob())).rejects.toBeInstanceOf(Error)
     expect(jest.getTimerCount()).toBe(0)
+})
+
+
+test('lock ownership loss aborts the executor and prevents publishing its late result', async () => {
+    const execution = deferred()
+    const fixture = makeFixture({ executor: { execute: jest.fn(() => execution.promise) } })
+    const controller = new AbortController()
+    const pending = fixture.processor(makeJob(), { signal: controller.signal })
+    const completion = track(pending)
+    await settleUntil(() => fixture.executor.execute.mock.calls.length === 1)
+    const reason = new Error('Browser job lock was lost')
+    controller.abort(reason)
+    expect(await completion.completion).toMatchObject({ status: 'rejected', value: reason })
+    expect(fixture.executor.execute.mock.calls[0][1].signal.aborted).toBe(true)
+    execution.resolve({ code: 200 })
+    await settleProcessorStart()
+    expect(fixture.resultStore.put).not.toHaveBeenCalled()
 })

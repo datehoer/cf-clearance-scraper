@@ -3,7 +3,7 @@ const { createCfsolveProducer } = require('../src/module/cfsolveProducer')
 const { cfsolveError } = require('../src/module/cfsolveErrors')
 const { createApp } = require('../src/app')
 const { createLogger } = require('../src/module/logger')
-const { createBoundedJobRunner } = require('../src/module/boundedJobRunner')
+const { createVmJobRunner } = require('../src/module/vmJobRunner')
 
 const data = { mode: 'source', engine: 'cfsolve', url: 'https://www.ymca.org/get-involved/careers/opportunities/open-positions?page=24' }
 const browserResult = { source: '<h1>Jobs</h1>', code: 200, status: 200, finalUrl: data.url }
@@ -106,8 +106,8 @@ test('real runner deadlines bound both stages and release cancelled execution', 
         const execute = jest.fn((_data, { signal }) => new Promise((_resolve, reject) => {
             signal.addEventListener('abort', () => reject(signal.reason), { once: true })
         }))
-        const nativeProducer = createBoundedJobRunner({ execute, concurrency: 1, maxWaiting: 1, requestTimeoutMs: 80 })
-        const browserProducer = createBoundedJobRunner({ execute, concurrency: 1, maxWaiting: 1, requestTimeoutMs: 80 })
+        const nativeProducer = createVmJobRunner({ execute, concurrency: 1, maxWaiting: 1, requestTimeoutMs: 80 })
+        const browserProducer = createVmJobRunner({ execute, concurrency: 1, maxWaiting: 1, requestTimeoutMs: 80 })
         const producer = createCfsolveProducer({ nativeProducer, browserProducer, requestDeadlineMs: 80 })
         const result = producer.submit(data)
         const assertion = expect(result).rejects.toMatchObject({ code: 'REQUEST_TIMEOUT',

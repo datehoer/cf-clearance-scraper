@@ -159,7 +159,7 @@ test('loads the documented CLI environment and validates unsafe input', () => {
         mode: 'source',
         concurrency: 18,
         durationSeconds: 30,
-        requestTimeoutMs: 200000,
+        requestTimeoutMs: 260000,
         clientKey: 'test-client-key',
         siteKey: null,
     })

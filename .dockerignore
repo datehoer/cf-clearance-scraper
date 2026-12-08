@@ -7,5 +7,7 @@ Dockerfile
 README.md
 .env
 .env.*
-.learnings
-tests
+workspace/
+.venv-browser/
+**/__pycache__/
+native/**/target/

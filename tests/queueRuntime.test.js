@@ -27,11 +27,19 @@ function testConfig() {
             prefix: 'test-prefix',
             name: 'test-queue',
             workerConcurrency: 6,
+            vmWorkerConcurrency: 2,
+            cfsolveWorkerConcurrency: 1,
             maxWaiting: 101,
             attempts: 3,
             backoffMs: 1200,
         },
-        timeouts: { queueWaitMs: 110000, browserMs: 60000, requestMs: 175000 },
+        timeouts: {
+            queueWaitMs: 110000,
+            browserMs: 60000,
+            browserCleanupMs: 10000,
+            requestMs: 175000,
+        },
+        browser: { recycleMaxJobs: 1500, recycleHeapUsedBytes: 681574400 },
         result: { ttlSeconds: 61, maxBytes: 4097, compression: 'gzip' },
         encryptionKey: Buffer.alloc(32, 7),
     }
@@ -43,9 +51,16 @@ function createHarness({ connected = true, accepting = true } = {}) {
     const queueInstances = []
     const queueEventsInstances = []
     const workerInstances = []
+    const browserReadyListeners = new Set()
+    const browserRecycleListeners = new Set()
     let browserReady = false
     let redisConnected = connected
     let redisAccepting = accepting
+
+    function setBrowserReady(value) {
+        browserReady = value
+        for (const listener of [...browserReadyListeners]) listener(value)
+    }
 
     class FakeRedis extends EventEmitter {
         constructor(options) {
@@ -103,64 +118,93 @@ function createHarness({ connected = true, accepting = true } = {}) {
             this.name = name
             this.processor = processor
             this.options = options
-            this.loop = deferred()
-            this.run = jest.fn(() => {
-                calls.push('worker.run')
-                return this.loop.promise
-            })
+            this.loops = []
+            this.loop = null
+            this.runPromise = null
+            this.running = false
+            this.paused = false
+            this.holdActiveJob = false
+            this.run = jest.fn((...args) => FakeWorker.prototype.run.apply(this, args))
             this.waitUntilReady = jest.fn(async () => {
                 calls.push('worker.waitUntilReady')
             })
             this.pause = jest.fn(async immediate => {
                 calls.push(`worker.pause:${immediate}`)
+                this.paused = true
+                if (immediate || !this.running) return
+
+                const loop = this.loop
+                const runPromise = this.runPromise
+                if (!this.holdActiveJob) loop.resolve()
+                await runPromise
+            })
+            this.resume = jest.fn(() => {
+                calls.push('worker.resume')
+                this.paused = false
+                if (!this.running) this.run()
             })
             this.close = jest.fn(async () => {
                 calls.push('worker.close')
-                this.loop.resolve()
+                this.loop?.resolve()
+                await this.runPromise?.catch(() => {})
             })
             workerInstances.push(this)
+        }
+
+        run() {
+            calls.push('worker.run')
+            if (this.running) {
+                return Promise.reject(new Error('Worker is already running.'))
+            }
+
+            this.running = true
+            if (this.paused) {
+                this.running = false
+                return Promise.resolve()
+            }
+
+            const loop = deferred()
+            this.loops.push(loop)
+            this.loop = loop
+            const runPromise = loop.promise.finally(() => {
+                if (this.runPromise === runPromise) this.running = false
+                this.holdActiveJob = false
+            })
+            this.runPromise = runPromise
+            return runPromise
         }
     }
-
-    // The fair dispatcher replaces the single BullMQ Worker: it owns both queue
-    // groups and exposes the same lifecycle surface.
-    const fairWorker = new (class extends EventEmitter {
-        constructor() {
-            super()
-            this.loop = deferred()
-            this.run = jest.fn(() => {
-                calls.push('worker.run')
-                return this.loop.promise
-            })
-            this.waitUntilReady = jest.fn(async () => {
-                calls.push('worker.waitUntilReady')
-            })
-            this.pause = jest.fn(async immediate => {
-                calls.push(`worker.pause:${immediate}`)
-            })
-            this.close = jest.fn(async () => {
-                calls.push('worker.close')
-                this.loop.resolve()
-            })
-            workerInstances.push(this)
-        }
-    })()
 
     const codec = { name: 'codec' }
     const resultStore = { name: 'resultStore' }
     const executor = { name: 'executor' }
     const processor = jest.fn()
     const producer = { submit: jest.fn() }
+    const vmJobRunner = { submit: jest.fn() }
     const browserManager = {
         start: jest.fn(async () => {
             calls.push('browser.start')
-            browserReady = true
+            setBrowserReady(true)
             calls.push('browser.ready')
         }),
         isReady: jest.fn(() => browserReady),
+        onReadyChange: jest.fn(listener => {
+            browserReadyListeners.add(listener)
+            return () => browserReadyListeners.delete(listener)
+        }),
+        onRecycleRequest: jest.fn(listener => {
+            browserRecycleListeners.add(listener)
+            return () => browserRecycleListeners.delete(listener)
+        }),
+        recordJobSettled: jest.fn(),
+        recycle: jest.fn(async () => {
+            calls.push('browser.recycle')
+            setBrowserReady(false)
+            setBrowserReady(true)
+        }),
         close: jest.fn(async () => {
             calls.push('browser.close')
-            browserReady = false
+            setBrowserReady(false)
         }),
     }
     const redisHealth = {
@@ -187,7 +231,14 @@ function createHarness({ connected = true, accepting = true } = {}) {
         createJobExecutor: jest.fn(() => executor),
         createJobProcessor: jest.fn(() => processor),
         createJobProducer: jest.fn(() => producer),
-        createFairWorker: jest.fn(() => fairWorker),
+        createFairWorker: jest.fn(({ names, processor, connection, prefix, concurrency }) => {
+            const worker = new FakeWorker(names.token, processor, {
+                connection, prefix, concurrency, autorun: false,
+            })
+            worker.snapshot = () => ({ token: 0, source: 0 })
+            return worker
+        }),
+        createVmJobRunner: jest.fn(() => vmJobRunner),
     }
 
     return {
@@ -200,16 +251,21 @@ function createHarness({ connected = true, accepting = true } = {}) {
         queueInstances,
         queueEventsInstances,
         workerInstances,
-        fairWorker,
         factories,
         codec,
         resultStore,
         executor,
         processor,
         producer,
+        vmJobRunner,
         browserManager,
+        browserReadyListeners,
+        browserRecycleListeners,
         redisHealth,
-        setBrowserReady(value) { browserReady = value },
+        setBrowserReady,
+        requestBrowserRecycle(reason) {
+            for (const listener of [...browserRecycleListeners]) listener(reason)
+        },
         setRedisConnected(value) { redisConnected = value },
         setRedisAccepting(value) { redisAccepting = value },
     }
@@ -230,6 +286,7 @@ function buildRuntime(harness, overrides = {}) {
             solveTurnstileMin: jest.fn(),
             solveTurnstileMax: jest.fn(),
             wafSession: jest.fn(),
+            awsWafVmSession: jest.fn(),
         },
         clock: { now: jest.fn(() => 123) },
         cancelPollMs: 321,
@@ -252,6 +309,7 @@ test('assembles isolated Redis clients, BullMQ components, and module factories 
         solveTurnstileMin: jest.fn(),
         solveTurnstileMax: jest.fn(),
         wafSession: jest.fn(),
+        awsWafVmSession: jest.fn(),
     }
     const clock = { now: jest.fn(() => 999) }
     const logger = { info: jest.fn(), error: jest.fn(), warn: jest.fn() }
@@ -305,16 +363,16 @@ test('assembles isolated Redis clients, BullMQ components, and module factories 
             autorun: false,
         },
     })
-    // Both queue groups are created; the fair dispatcher owns their workers.
-    expect(harness.queueInstances.map(queue => queue.name)).toEqual([
-        config.queue.name,
-        `${config.queue.name}-source`,
-    ])
-    expect(harness.queueEventsInstances.map(events => events.name)).toEqual([
-        config.queue.name,
-        `${config.queue.name}-source`,
-    ])
-    expect(harness.fairWorker).toBeDefined()
+    expect(harness.workerInstances[0]).toMatchObject({
+        name: config.queue.name,
+        processor: harness.processor,
+        options: {
+            connection: harness.redisInstances[1],
+            prefix: config.queue.prefix,
+            concurrency: config.queue.workerConcurrency,
+            autorun: false,
+        },
+    })
     expect(harness.queueInstances[0].getMaxListeners()).toBe(config.queue.maxWaiting * 2)
     expect(harness.queueEventsInstances[0].getMaxListeners()).toBe(EventEmitter.defaultMaxListeners)
     expect(harness.workerInstances[0].getMaxListeners()).toBe(EventEmitter.defaultMaxListeners)
@@ -341,16 +399,25 @@ test('assembles isolated Redis clients, BullMQ components, and module factories 
         connect,
         launchOptions,
         retryDelayMs: 4567,
+        recycleMaxJobs: config.browser.recycleMaxJobs,
+        recycleHeapUsedBytes: config.browser.recycleHeapUsedBytes,
+        recycleDrainTimeoutMs: config.timeouts.browserCleanupMs,
+        onUnrecoverableRecycle: expect.any(Function),
         metrics,
         logger,
     })
     expect(harness.factories.createJobExecutor).toHaveBeenCalledWith({
         browserManager: harness.browserManager,
         browserTimeoutMs: config.timeouts.browserMs,
-        endpoints,
+        browserCleanupTimeoutMs: config.timeouts.browserCleanupMs,
         metrics,
+        logger,
+        endpoints,
     })
     expect(harness.factories.createJobProcessor).toHaveBeenCalledWith({
+        browserTimeoutMs: config.timeouts.browserMs,
+        browserCleanupTimeoutMs: config.timeouts.browserCleanupMs,
+        backoffMs: config.queue.backoffMs,
         codec: harness.codec,
         executor: harness.executor,
         resultStore: harness.resultStore,
@@ -361,15 +428,10 @@ test('assembles isolated Redis clients, BullMQ components, and module factories 
         metrics,
         logger,
     })
-    expect(harness.factories.createFairWorker).toHaveBeenCalledWith(expect.objectContaining({
-        names: { token: config.queue.name, source: `${config.queue.name}-source` },
-        concurrency: config.queue.workerConcurrency,
-        sourceReservedSlots: config.queue.sourceReservedSlots,
-    }))
-    expect(harness.factories.createJobProducer).toHaveBeenCalledTimes(2)
-    expect(harness.factories.createJobProducer).toHaveBeenNthCalledWith(1, expect.objectContaining({
+    expect(harness.factories.createJobProducer).toHaveBeenCalledWith({
         queue: harness.queueInstances[0],
         queueEvents: harness.queueEventsInstances[0],
+        getWaitingCount: expect.any(Function),
         redis: harness.redisInstances[0],
         redisHealth: harness.redisHealth,
         codec: harness.codec,
@@ -378,24 +440,20 @@ test('assembles isolated Redis clients, BullMQ components, and module factories 
         maxWaiting: config.queue.maxWaiting,
         queueWaitTimeoutMs: config.timeouts.queueWaitMs,
         requestDeadlineMs: config.timeouts.requestMs,
+        sourceRequestDeadlineMs: config.timeouts.sourceRequestMs,
+        sourceQueueWaitTimeoutMs: config.timeouts.sourceQueueWaitMs,
         attempts: config.queue.attempts,
         backoffMs: config.queue.backoffMs,
         clock,
         logger,
-    }))
-    expect(harness.factories.createJobProducer).toHaveBeenNthCalledWith(2, expect.objectContaining({
-        queue: harness.queueInstances[1],
-        queueEvents: harness.queueEventsInstances[1],
-    }))
-    // The runtime exposes a routing facade: browser modes delegate to the
-    // distributed producer, while the native engine keeps its own slots.
+    })
+    expect(harness.factories.createVmJobRunner).toHaveBeenCalledWith({
+        execute: expect.any(Function),
+        concurrency: config.queue.vmWorkerConcurrency,
+        maxWaiting: config.queue.maxWaiting,
+        requestTimeoutMs: config.timeouts.requestMs,
+    })
     expect(runtime.producer).not.toBe(harness.producer)
-    // Browser modes delegate straight to the distributed producer.
-    void runtime.producer.submit({ mode: 'source', url: 'https://example.test/' })
-    expect(harness.producer.submit).toHaveBeenCalledWith(
-        { mode: 'source', url: 'https://example.test/' },
-        undefined,
-    )
     expect(metrics.bindCollector).toHaveBeenCalledTimes(1)
 
     const serializedSnapshot = JSON.stringify(runtime.snapshot())
@@ -436,10 +494,14 @@ test('binds scrape-time queue gauges and records stalled and Redis events safely
     })
 
     const collector = metrics.bindCollector.mock.calls[0][0]
-    // Admission is shared, so the gauges aggregate both queues.
     await expect(collector()).resolves.toEqual({
         waitingJobs: 6,
         delayedJobs: 4,
+        queueClasses: {
+            token: { waitingJobs: 3, delayedJobs: 2, oldestWaitSeconds: 1 },
+            source: { waitingJobs: 3, delayedJobs: 2, oldestWaitSeconds: 1 },
+        },
+        activeClasses: { token: 0, source: 0 },
         oldestWaitSeconds: 1,
         browserReady: false,
         redisMemoryRatio: 0.125,
@@ -485,6 +547,79 @@ test('starts the browser, queue, QueueEvents, and Worker in readiness order', as
     expect(runtime.snapshot().redis).toMatchObject({ connected: true, accepting: false })
 
     await runtime.close()
+})
+
+test('starts VM routing while Chromium is still unavailable', async () => {
+    const harness = createHarness()
+    const browserStart = deferred()
+    harness.browserManager.start.mockImplementationOnce(() => {
+        harness.calls.push('browser.start')
+        return browserStart.promise
+    })
+    const runtime = buildRuntime(harness)
+
+    await runtime.start()
+
+    expect(runtime.isReady()).toBe(true)
+    expect(runtime.snapshot()).toMatchObject({
+        browserReady: false,
+        workerReady: false,
+    })
+    expect(harness.workerInstances[0].pause).toHaveBeenCalledWith(false)
+    await runtime.close()
+    browserStart.resolve()
+})
+
+test('routes VM jobs outside the browser queue while preserving browser queue routing', async () => {
+    const harness = createHarness()
+    const runtime = buildRuntime(harness)
+    const options = { signal: new AbortController().signal }
+    const vmData = { mode: 'waf-session', engine: 'vm', url: 'https://example.com' }
+    const browserData = { mode: 'source', url: 'https://example.com' }
+
+    runtime.producer.submit(vmData, options)
+    runtime.producer.submit(browserData, options)
+
+    expect(harness.vmJobRunner.submit).toHaveBeenCalledWith(vmData, options)
+    expect(harness.producer.submit).toHaveBeenCalledWith(browserData, options)
+})
+
+test('routes cfsolve through an independent runner capped by the source deadline', () => {
+    const harness = createHarness()
+    const nativeRunner = { submit: jest.fn() }
+    harness.factories.createVmJobRunner.mockReturnValueOnce(harness.vmJobRunner)
+        .mockReturnValueOnce(nativeRunner)
+    const config = testConfig()
+    config.timeouts.sourceRequestMs = 45000
+    const runtime = buildRuntime(harness, { config })
+    const input = { mode: 'source', engine: 'cfsolve', url: 'https://careers.cognizant.com/global-en/jobs' }
+    const options = { requestTimeoutMs: 5000, signal: new AbortController().signal }
+    runtime.producer.submit(input, options)
+    expect(nativeRunner.submit).toHaveBeenCalledWith(input, { ...options, requestTimeoutMs: 2500 })
+    expect(harness.vmJobRunner.submit).not.toHaveBeenCalled()
+    expect(harness.producer.submit).not.toHaveBeenCalled()
+    expect(harness.factories.createVmJobRunner).toHaveBeenNthCalledWith(2, {
+        execute: expect.any(Function), concurrency: 1, maxWaiting: config.queue.maxWaiting,
+        requestTimeoutMs: 45000,
+    })
+})
+
+test('recovers an exhausted native solve through the existing source browser producer', async () => {
+    const harness = createHarness()
+    const nativeRunner = { submit: jest.fn().mockRejectedValue(Object.assign(new Error('rejected'), {
+        code: 'CFSOLVE_CHALLENGE_FAILED', statusCode: 500, retryable: false,
+    })) }
+    harness.factories.createVmJobRunner.mockReturnValueOnce(harness.vmJobRunner)
+        .mockReturnValueOnce(nativeRunner)
+    const runtime = buildRuntime(harness)
+    harness.producer.submit.mockResolvedValue({ code: 200, status: 200,
+        source: '<h1>YMCA jobs</h1>', finalUrl: 'https://www.ymca.org/' })
+    const input = { mode: 'source', engine: 'cfsolve', url: 'https://www.ymca.org/' }
+    await expect(runtime.producer.submit(input, { requestId: 'fallback-request' }))
+        .resolves.toMatchObject({ code: 200, engine_used: 'browser',
+            fallback: { from: 'cfsolve', error: { errorCode: 'CFSOLVE_CHALLENGE_FAILED' } } })
+    expect(harness.producer.submit).toHaveBeenCalledWith({ mode: 'source', url: input.url },
+        expect.objectContaining({ requestId: 'fallback-request', requestTimeoutMs: expect.any(Number) }))
 })
 
 test('waits for the producer Queue connection before the initial Redis health check', async () => {
@@ -649,8 +784,9 @@ test('derives readiness dynamically and pauses fetching idempotently without clo
     await runtime.start()
 
     harness.setBrowserReady(false)
-    expect(runtime.isReady()).toBe(false)
+    expect(runtime.isReady()).toBe(true)
     harness.setBrowserReady(true)
+    await new Promise(resolve => setImmediate(resolve))
     harness.setRedisConnected(false)
     expect(runtime.isReady()).toBe(false)
     harness.setRedisConnected(true)
@@ -662,12 +798,522 @@ test('derives readiness dynamically and pauses fetching idempotently without clo
     await firstPause
 
     expect(runtime.isReady()).toBe(false)
-    expect(harness.workerInstances[0].pause).toHaveBeenCalledTimes(1)
+    expect(harness.workerInstances[0].pause).toHaveBeenCalledTimes(2)
+    expect(harness.workerInstances[0].pause).toHaveBeenNthCalledWith(1, false)
     expect(harness.workerInstances[0].pause).toHaveBeenCalledWith(true)
     expect(harness.workerInstances[0].close).not.toHaveBeenCalled()
     expect(harness.queueEventsInstances[0].close).not.toHaveBeenCalled()
     expect(harness.redisInstances[0].quit).not.toHaveBeenCalled()
 
+    await runtime.close()
+})
+
+test('pauses the local Worker once immediately when the browser disconnects', async () => {
+    const harness = createHarness()
+    const runtime = buildRuntime(harness)
+    await runtime.start()
+
+    harness.setBrowserReady(false)
+
+    expect(runtime.isReady()).toBe(true)
+    expect(harness.workerInstances[0].pause).toHaveBeenCalledTimes(1)
+    expect(harness.workerInstances[0].pause).toHaveBeenCalledWith(false)
+    expect(harness.workerInstances[0].close).not.toHaveBeenCalled()
+    expect(harness.browserManager.close).not.toHaveBeenCalled()
+    expect(harness.queueEventsInstances[0].close).not.toHaveBeenCalled()
+    expect(harness.queueInstances[0].close).not.toHaveBeenCalled()
+    expect(harness.redisInstances[0].quit).not.toHaveBeenCalled()
+    expect(harness.redisInstances[1].quit).not.toHaveBeenCalled()
+
+    await runtime.close()
+})
+
+test('drains active work before recycling the browser and resumes without lowering concurrency', async () => {
+    const harness = createHarness()
+    const runtime = buildRuntime(harness)
+    await runtime.start()
+    const worker = harness.workerInstances[0]
+    worker.holdActiveJob = true
+
+    harness.requestBrowserRecycle('max_jobs')
+    await waitUntilCalled(worker.pause)
+
+    expect(worker.pause).toHaveBeenCalledWith(false)
+    expect(harness.browserManager.recycle).not.toHaveBeenCalled()
+
+    worker.loop.resolve()
+    await waitUntilCalled(harness.browserManager.recycle)
+    await new Promise(resolve => setImmediate(resolve))
+
+    expect(harness.browserManager.recycle).toHaveBeenCalledWith('max_jobs')
+    expect(worker.options.concurrency).toBe(6)
+    expect(worker.resume).toHaveBeenCalledTimes(1)
+    expect(runtime.isReady()).toBe(true)
+    await runtime.close()
+})
+
+test.each([false, true])('memory pressure recycles before active jobs drain (ordinary recycle already pending: %s)', async alreadyPending => {
+    const harness = createHarness()
+    const runtime = buildRuntime(harness)
+    await runtime.start()
+    const worker = harness.workerInstances[0]
+    worker.holdActiveJob = true
+    if (alreadyPending) harness.requestBrowserRecycle('max_jobs')
+
+    harness.requestBrowserRecycle('container_memory')
+    await waitUntilCalled(harness.browserManager.recycle)
+    expect(worker.pause).toHaveBeenCalledWith(false)
+    expect(harness.browserManager.recycle).toHaveBeenCalledWith('container_memory')
+    expect(worker.resume).not.toHaveBeenCalled()
+    expect(worker.options.concurrency).toBe(6)
+
+    worker.loop.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+    expect(harness.browserManager.recycle).toHaveBeenCalledTimes(1)
+    expect(worker.resume).toHaveBeenCalledTimes(1)
+    expect(runtime.isReady()).toBe(true)
+    await runtime.close()
+})
+
+test('does not lose a cleanup recycle accepted after memory recovery while old jobs are still draining', async () => {
+    const harness = createHarness()
+    const runtime = buildRuntime(harness)
+    await runtime.start()
+    const worker = harness.workerInstances[0]
+    worker.holdActiveJob = true
+    harness.requestBrowserRecycle('container_memory')
+    await waitUntilCalled(harness.browserManager.recycle)
+    await new Promise(resolve => setImmediate(resolve))
+
+    // The new browser is ready, but the previous Worker run has not drained.
+    harness.requestBrowserRecycle('cleanup_timeout')
+    worker.loop.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+
+    expect(harness.browserManager.recycle.mock.calls).toEqual([
+        ['container_memory'], ['cleanup_timeout'],
+    ])
+    expect(worker.options.concurrency).toBe(6)
+    expect(runtime.isReady()).toBe(true)
+    await runtime.close()
+})
+
+test('handles renewed memory pressure on a new browser while old jobs are still draining', async () => {
+    const harness = createHarness()
+    const runtime = buildRuntime(harness)
+    await runtime.start()
+    const worker = harness.workerInstances[0]
+    worker.holdActiveJob = true
+    harness.requestBrowserRecycle('container_memory')
+    await new Promise(resolve => setImmediate(resolve))
+    harness.requestBrowserRecycle('container_memory')
+    await new Promise(resolve => setImmediate(resolve))
+    expect(harness.browserManager.recycle).toHaveBeenCalledTimes(2)
+    worker.loop.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+    expect(worker.resume).toHaveBeenCalledTimes(1)
+    expect(runtime.isReady()).toBe(true)
+    await runtime.close()
+})
+
+test('does not start deferred memory recycling after shutdown begins', async () => {
+    const harness = createHarness()
+    const runtime = buildRuntime(harness)
+    await runtime.start()
+    harness.requestBrowserRecycle('container_memory')
+    await runtime.close()
+    expect(harness.browserManager.recycle).not.toHaveBeenCalled()
+})
+
+test('records settled worker events for recycle thresholds', async () => {
+    const harness = createHarness()
+    const runtime = buildRuntime(harness)
+
+    harness.workerInstances[0].emit('completed', { id: '1' })
+    harness.workerInstances[0].emit('failed', { id: '2' }, new Error('failed'))
+
+    expect(harness.browserManager.recordJobSettled).toHaveBeenCalledTimes(2)
+    await runtime.close()
+})
+
+test('waits for a transient browser pause before resuming Worker fetching', async () => {
+    const harness = createHarness()
+    const runtime = buildRuntime(harness)
+    await runtime.start()
+    const worker = harness.workerInstances[0]
+    const pausedRun = worker.loop
+    worker.holdActiveJob = true
+
+    harness.setBrowserReady(false)
+    expect(runtime.isReady()).toBe(true)
+    expect(worker.pause).toHaveBeenCalledWith(false)
+
+    harness.setBrowserReady(true)
+    await new Promise(resolve => setImmediate(resolve))
+    expect(worker.resume).not.toHaveBeenCalled()
+    expect(runtime.isReady()).toBe(true)
+
+    pausedRun.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+
+    expect(worker.resume).toHaveBeenCalledTimes(1)
+    expect(runtime.isReady()).toBe(true)
+    await runtime.close()
+})
+
+test('invalidates a stale reconnect while browser pause is pending and resumes on a later ready event', async () => {
+    const harness = createHarness()
+    const runtime = buildRuntime(harness)
+    await runtime.start()
+    const worker = harness.workerInstances[0]
+    const pausedRun = worker.loop
+    worker.holdActiveJob = true
+
+    harness.setBrowserReady(false)
+    harness.setBrowserReady(true)
+    harness.setBrowserReady(false)
+    expect(runtime.isReady()).toBe(true)
+    expect(worker.pause).toHaveBeenCalledTimes(1)
+
+    pausedRun.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+    expect(worker.resume).not.toHaveBeenCalled()
+    expect(runtime.isReady()).toBe(true)
+
+    harness.setBrowserReady(true)
+    await new Promise(resolve => setImmediate(resolve))
+    expect(worker.resume).toHaveBeenCalledTimes(1)
+    expect(runtime.isReady()).toBe(true)
+    await runtime.close()
+})
+
+test('does not resume from the initial browser ready notification before Worker startup', async () => {
+    const harness = createHarness()
+    const runtime = buildRuntime(harness)
+    const queueReady = deferred()
+    harness.queueInstances[0].waitUntilReady.mockImplementationOnce(() => {
+        harness.calls.push('queue.waitUntilReady')
+        return queueReady.promise
+    })
+
+    expect(harness.browserManager.onReadyChange).toHaveBeenCalledTimes(1)
+    expect(harness.browserReadyListeners.size).toBe(1)
+    const startPromise = runtime.start()
+    await waitUntilCalled(harness.queueInstances[0].waitUntilReady)
+
+    expect(harness.workerInstances[0].resume).not.toHaveBeenCalled()
+    expect(harness.calls).toEqual([
+        'browser.start',
+        'browser.ready',
+        'queue.waitUntilReady',
+        'queue.waitUntilReady',
+    ])
+    expect(harness.queueEventsInstances[0].run).not.toHaveBeenCalled()
+    expect(harness.workerInstances[0].run).not.toHaveBeenCalled()
+
+    queueReady.resolve()
+    await startPromise
+    expect(harness.calls.indexOf('queue.waitUntilReady'))
+        .toBeLessThan(harness.calls.indexOf('queueEvents.run'))
+    expect(harness.calls.indexOf('queueEvents.run'))
+        .toBeLessThan(harness.calls.indexOf('worker.run'))
+    expect(harness.workerInstances[0].resume).not.toHaveBeenCalled()
+    await runtime.close()
+})
+
+test('keeps permanent pause idempotent and authoritative over browser reconnects', async () => {
+    const harness = createHarness()
+    const runtime = buildRuntime(harness)
+    await runtime.start()
+    const worker = harness.workerInstances[0]
+    const pausedRun = worker.loop
+    worker.holdActiveJob = true
+
+    harness.setBrowserReady(false)
+    harness.setBrowserReady(true)
+    const firstPause = runtime.pause()
+    const secondPause = runtime.pause()
+
+    expect(secondPause).toBe(firstPause)
+    expect(runtime.isReady()).toBe(false)
+    expect(worker.pause.mock.calls).toEqual([[false]])
+    expect(worker.resume).not.toHaveBeenCalled()
+
+    pausedRun.resolve()
+    await firstPause
+    expect(worker.pause.mock.calls).toEqual([[false], [true]])
+    expect(worker.resume).not.toHaveBeenCalled()
+
+    harness.setBrowserReady(true)
+    await new Promise(resolve => setImmediate(resolve))
+    expect(worker.resume).not.toHaveBeenCalled()
+    expect(runtime.isReady()).toBe(false)
+    await runtime.close()
+})
+
+test('unsubscribes reconnect handling before browser close and ignores late ready events', async () => {
+    const harness = createHarness()
+    const runtime = buildRuntime(harness)
+    await runtime.start()
+    const worker = harness.workerInstances[0]
+    const pausedRun = worker.loop
+    worker.holdActiveJob = true
+    harness.browserManager.close.mockImplementationOnce(async () => {
+        harness.calls.push('browser.close')
+        harness.setBrowserReady(true)
+    })
+
+    expect(harness.browserReadyListeners.size).toBe(1)
+    harness.setBrowserReady(false)
+    harness.setBrowserReady(true)
+    const closePromise = runtime.close()
+
+    expect(harness.browserReadyListeners.size).toBe(0)
+    expect(worker.pause.mock.calls).toEqual([[false]])
+    expect(worker.resume).not.toHaveBeenCalled()
+
+    pausedRun.resolve()
+    await closePromise
+    expect(worker.pause.mock.calls).toEqual([[false], [true]])
+    expect(harness.calls.indexOf('worker.pause:true'))
+        .toBeLessThan(harness.calls.indexOf('browser.close'))
+    expect(worker.resume).not.toHaveBeenCalled()
+
+    harness.setBrowserReady(true)
+    await new Promise(resolve => setImmediate(resolve))
+    expect(worker.resume).not.toHaveBeenCalled()
+    expect(runtime.isReady()).toBe(false)
+})
+
+test('observes transient browser pause rejection without an unhandled rejection', async () => {
+    const harness = createHarness()
+    const logger = { error: jest.fn() }
+    const runtime = buildRuntime(harness, { logger })
+    const browserPause = deferred()
+    const unhandledRejections = []
+    const onUnhandledRejection = error => unhandledRejections.push(error)
+    process.on('unhandledRejection', onUnhandledRejection)
+
+    try {
+        await runtime.start()
+        harness.workerInstances[0].pause.mockImplementation(immediate => {
+            harness.calls.push(`worker.pause:${immediate}`)
+            return immediate ? Promise.resolve() : browserPause.promise
+        })
+
+        harness.setBrowserReady(false)
+        await waitUntilCalled(harness.workerInstances[0].pause)
+        browserPause.reject(new Error(`pause failed at ${testConfig().redis.host}`))
+        await new Promise(resolve => setImmediate(resolve))
+
+        expect(unhandledRejections).toEqual([])
+        expect(logger.error).toHaveBeenCalledTimes(1)
+        expect(JSON.stringify(logger.error.mock.calls[0])).not.toContain(testConfig().redis.host)
+        expect(runtime.snapshot()).toMatchObject({
+            ready: false,
+            workerReady: false,
+            backgroundHealthy: false,
+        })
+
+        harness.setBrowserReady(true)
+        await new Promise(resolve => setImmediate(resolve))
+        expect(harness.workerInstances[0].resume).not.toHaveBeenCalled()
+    } finally {
+        process.removeListener('unhandledRejection', onUnhandledRejection)
+        await runtime.close().catch(() => {})
+    }
+})
+
+test('treats Worker run fulfillment caused by transient browser pause as expected', async () => {
+    const harness = createHarness()
+    const logger = { error: jest.fn() }
+    const runtime = buildRuntime(harness, { logger })
+    await runtime.start()
+
+    harness.setBrowserReady(false)
+    expect(harness.workerInstances[0].pause).toHaveBeenCalledWith(false)
+    harness.workerInstances[0].loop.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+
+    expect(runtime.snapshot()).toMatchObject({
+        ready: true,
+        workerReady: false,
+        backgroundHealthy: true,
+    })
+    expect(logger.error).not.toHaveBeenCalled()
+
+    harness.setBrowserReady(true)
+    await new Promise(resolve => setImmediate(resolve))
+    expect(harness.workerInstances[0].resume).toHaveBeenCalledTimes(1)
+    expect(runtime.isReady()).toBe(true)
+    await runtime.close()
+})
+
+test('treats a setup-phase Worker run continued by resume as still unexpected on fulfillment', async () => {
+    const harness = createHarness()
+    const logger = { error: jest.fn() }
+    const runtime = buildRuntime(harness, { logger })
+    const worker = harness.workerInstances[0]
+    await runtime.start()
+    worker.pause.mockImplementationOnce(async immediate => {
+        harness.calls.push(`worker.pause:${immediate}`)
+        worker.paused = true
+    })
+
+    harness.setBrowserReady(false)
+    harness.setBrowserReady(true)
+    await new Promise(resolve => setImmediate(resolve))
+
+    expect(worker.resume).toHaveBeenCalledTimes(1)
+    expect(worker.run).toHaveBeenCalledTimes(1)
+    expect(worker.running).toBe(true)
+    expect(runtime.isReady()).toBe(true)
+
+    worker.loop.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+
+    expect(runtime.snapshot()).toMatchObject({
+        ready: false,
+        workerReady: false,
+        backgroundHealthy: false,
+    })
+    expect(logger.error).toHaveBeenCalledTimes(1)
+    expect(logger.error).toHaveBeenCalledWith(expect.objectContaining({
+        component: 'worker',
+        message: 'worker run loop stopped unexpectedly',
+    }))
+    await runtime.close()
+})
+
+test('marks runtime unhealthy when a resumed Worker run fulfills unexpectedly', async () => {
+    const harness = createHarness()
+    const logger = { error: jest.fn() }
+    const runtime = buildRuntime(harness, { logger })
+    const worker = harness.workerInstances[0]
+    await runtime.start()
+
+    harness.setBrowserReady(false)
+    worker.loops[0].resolve()
+    await new Promise(resolve => setImmediate(resolve))
+    harness.setBrowserReady(true)
+    await new Promise(resolve => setImmediate(resolve))
+
+    expect(worker.run).toHaveBeenCalledTimes(2)
+    worker.loops[1].resolve()
+    await new Promise(resolve => setImmediate(resolve))
+
+    expect(runtime.snapshot()).toMatchObject({
+        ready: false,
+        workerReady: false,
+        backgroundHealthy: false,
+    })
+    expect(logger.error).toHaveBeenCalledTimes(1)
+    expect(logger.error).toHaveBeenCalledWith(expect.objectContaining({
+        component: 'worker',
+        message: 'worker run loop stopped unexpectedly',
+    }))
+    await runtime.close()
+})
+
+test('marks runtime unhealthy when a resumed Worker run rejects unexpectedly', async () => {
+    const harness = createHarness()
+    const logger = { error: jest.fn() }
+    const runtime = buildRuntime(harness, { logger })
+    const worker = harness.workerInstances[0]
+    await runtime.start()
+
+    harness.setBrowserReady(false)
+    worker.loops[0].resolve()
+    await new Promise(resolve => setImmediate(resolve))
+    harness.setBrowserReady(true)
+    await new Promise(resolve => setImmediate(resolve))
+
+    expect(worker.run).toHaveBeenCalledTimes(2)
+    const sensitiveMessage = `resumed run failed at ${testConfig().redis.host}`
+    void worker.loops[1].promise.catch(() => {})
+    worker.loops[1].reject(new Error(sensitiveMessage))
+    await new Promise(resolve => setImmediate(resolve))
+
+    expect(runtime.snapshot()).toMatchObject({
+        ready: false,
+        workerReady: false,
+        backgroundHealthy: false,
+    })
+    expect(logger.error).toHaveBeenCalledTimes(1)
+    const logged = JSON.stringify(logger.error.mock.calls[0])
+    expect(logged).toContain('worker')
+    expect(logged).not.toContain(testConfig().redis.host)
+    await runtime.close()
+})
+
+test('restores an inherited Worker run method after scoped resume interception', async () => {
+    const harness = createHarness()
+    const runtime = buildRuntime(harness)
+    const worker = harness.workerInstances[0]
+    const inheritedRun = Object.getPrototypeOf(worker).run
+    delete worker.run
+    expect(Object.hasOwn(worker, 'run')).toBe(false)
+    expect(worker.run).toBe(inheritedRun)
+    await runtime.start()
+
+    const pausedRun = worker.loop
+    worker.holdActiveJob = true
+    harness.setBrowserReady(false)
+    harness.setBrowserReady(true)
+    await new Promise(resolve => setImmediate(resolve))
+    expect(worker.resume).not.toHaveBeenCalled()
+
+    pausedRun.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+
+    expect(worker.resume).toHaveBeenCalledTimes(1)
+    expect(worker.loops).toHaveLength(2)
+    expect(Object.hasOwn(worker, 'run')).toBe(false)
+    expect(worker.run).toBe(inheritedRun)
+    expect(runtime.isReady()).toBe(true)
+    await runtime.close()
+})
+
+test('keeps expected Worker run ids isolated across two browser reconnect cycles', async () => {
+    const harness = createHarness()
+    const logger = { error: jest.fn() }
+    const runtime = buildRuntime(harness, { logger })
+    const worker = harness.workerInstances[0]
+    await runtime.start()
+
+    worker.holdActiveJob = true
+    const runA = worker.loop
+    harness.setBrowserReady(false)
+    harness.setBrowserReady(true)
+    runA.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+    expect(worker.loops).toHaveLength(2)
+    expect(runtime.isReady()).toBe(true)
+
+    worker.holdActiveJob = true
+    const runB = worker.loop
+    harness.setBrowserReady(false)
+    harness.setBrowserReady(true)
+    runB.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+    expect(worker.loops).toHaveLength(3)
+    expect(worker.resume).toHaveBeenCalledTimes(2)
+    expect(runtime.isReady()).toBe(true)
+
+    const runC = worker.loop
+    runC.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+
+    expect(runtime.snapshot()).toMatchObject({
+        ready: false,
+        workerReady: false,
+        backgroundHealthy: false,
+    })
+    expect(logger.error).toHaveBeenCalledTimes(1)
+    expect(logger.error).toHaveBeenCalledWith(expect.objectContaining({
+        component: 'worker',
+        message: 'worker run loop stopped unexpectedly',
+    }))
     await runtime.close()
 })
 
@@ -691,7 +1337,7 @@ test('closes every resource once in order and surfaces the first cleanup error',
     await expect(firstClose).rejects.toBe(firstError)
     await expect(secondClose).rejects.toBe(firstError)
 
-    expect(harness.calls.slice(harness.calls.indexOf('worker.pause:true'))).toEqual([
+    expect(harness.calls.slice(11)).toEqual([
         'worker.pause:true',
         'worker.close',
         'browser.close',
@@ -790,27 +1436,4 @@ test('returns the same promises for repeated start, pause, and close calls', asy
     expect(harness.queueInstances[0].close).toHaveBeenCalledTimes(1)
     expect(harness.redisInstances[0].quit).toHaveBeenCalledTimes(1)
     expect(harness.redisInstances[1].quit).toHaveBeenCalledTimes(1)
-})
-
-test('routes source jobs to the source queue and everything else to the token queue', async () => {
-    const harness = createHarness()
-    // Distinct producers per group so routing is observable.
-    const proxies = []
-    harness.factories.createJobProducer.mockImplementation(() => {
-        const proxy = { submit: jest.fn(async () => ({ code: 200 })) }
-        proxies.push(proxy)
-        return proxy
-    })
-    const runtime = buildRuntime(harness)
-
-    expect(proxies).toHaveLength(2)
-    const [tokenProducer, sourceProducer] = proxies
-
-    await runtime.producer.submit({ mode: 'source', url: 'https://example.test/' })
-    expect(sourceProducer.submit).toHaveBeenCalledTimes(1)
-    expect(tokenProducer.submit).not.toHaveBeenCalled()
-
-    await runtime.producer.submit({ mode: 'turnstile-min', url: 'https://example.test/' })
-    expect(tokenProducer.submit).toHaveBeenCalledTimes(1)
-    expect(sourceProducer.submit).toHaveBeenCalledTimes(1)
 })

@@ -1,79 +1,54 @@
 services:
-  # Optional Redis for the distributed (BullMQ) execution mode. Start it with
-  #   docker compose --profile queue up -d
-  # and set REDIS_HOST=redis. Without REDIS_HOST the service runs in-process.
   redis:
-    image: redis:7-alpine
-    profiles: ['queue']
-    command: ['redis-server', '--save', '', '--appendonly', 'no']
-    restart: unless-stopped
+    image: redis:6.2-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:6379:6379"
     healthcheck:
-      test: ['CMD', 'redis-cli', 'ping']
-      interval: 5s
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
       timeout: 3s
-      retries: 20
+      retries: 30
+      start_period: 2s
 
   cf-clearance-scraper:
     build: .
-    image: cf-clearance-scraper:node22.23.4-deps-20261022
-    container_name: cf-clearance-scraper
-    restart: unless-stopped
-    stop_grace_period: ${STOP_GRACE_PERIOD:-30s}
-    shm_size: 1gb
-    mem_limit: 2g
-    memswap_limit: 3g
-    logging:
-      driver: json-file
-      options:
-        max-size: 100m
-        max-file: '3'
+    init: true
+    stop_grace_period: 280s
     ports:
-    - ${BIND_ADDRESS:-127.0.0.1}:3000:3000
+      - "3000:3000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    cpus: 0.8
+    mem_limit: 2g
+    memswap_limit: 2g
+    pids_limit: 384
+    shm_size: 256m
     environment:
-      PORT: '3000'
-      BROWSER_LIMIT: ${BROWSER_LIMIT:-5}
-      BROWSER_TIMEOUT_MS: ${BROWSER_TIMEOUT_MS:-60000}
-      BROWSER_START_TIMEOUT_MS: ${BROWSER_START_TIMEOUT_MS:-30000}
-      BROWSER_MAX_START_ATTEMPTS: ${BROWSER_MAX_START_ATTEMPTS:-3}
-      BROWSER_RETRY_DELAY_MS: ${BROWSER_RETRY_DELAY_MS:-3000}
-      SHUTDOWN_GRACE_MS: ${SHUTDOWN_GRACE_MS:-15000}
-      TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-0}
-      CLIENT_KEY: ${CLIENT_KEY:?CLIENT_KEY must be set}
-      AUTH_TOKEN: ${AUTH_TOKEN:-}
-      AUDIT_HASH_KEY: ${AUDIT_HASH_KEY:-}
-      ALLOW_UNAUTHENTICATED: 'false'
-      BROWSER_HEADLESS: ${BROWSER_HEADLESS:-false}
-      BROWSER_DISABLE_XVFB: ${BROWSER_DISABLE_XVFB:-false}
-      CLARK_FINGERPRINT: ${CLARK_FINGERPRINT:-}
-      CLARK_FINGERPRINT_PLATFORM: ${CLARK_FINGERPRINT_PLATFORM:-linux}
-      CLARK_FINGERPRINT_BRAND: ${CLARK_FINGERPRINT_BRAND:-Chrome}
-      CLARK_FINGERPRINT_BRAND_VERSION: ${CLARK_FINGERPRINT_BRAND_VERSION:-156.0.0.0}
-      CLARK_FINGERPRINT_TIMEZONE: ${CLARK_FINGERPRINT_TIMEZONE:-America/New_York}
-      CLARK_FINGERPRINT_LOCALE: ${CLARK_FINGERPRINT_LOCALE:-en-US}
-      CLARK_FINGERPRINT_NETWORK_PROFILE: ${CLARK_FINGERPRINT_NETWORK_PROFILE:-residential}
-      # Distributed queue (optional). Leave REDIS_HOST empty for in-process mode.
-      REDIS_HOST: ${REDIS_HOST:-}
-      REDIS_PORT: ${REDIS_PORT:-6379}
-      REDIS_DB: ${REDIS_DB:-5}
-      REDIS_MEMORY_REJECT_PERCENT: ${REDIS_MEMORY_REJECT_PERCENT:-85}
-      QUEUE_PREFIX: ${QUEUE_PREFIX:-cfcs}
-      QUEUE_NAME: ${QUEUE_NAME:-cf-clearance-scraper-v1}
-      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-6}
-      QUEUE_MAX_WAITING: ${QUEUE_MAX_WAITING:-100}
-      QUEUE_WAIT_TIMEOUT_MS: ${QUEUE_WAIT_TIMEOUT_MS:-110000}
-      REQUEST_DEADLINE_MS: ${REQUEST_DEADLINE_MS:-175000}
-      JOB_ATTEMPTS: ${JOB_ATTEMPTS:-2}
-      JOB_BACKOFF_MS: ${JOB_BACKOFF_MS:-1000}
-      RESULT_TTL_SECONDS: ${RESULT_TTL_SECONDS:-60}
-      MAX_RESULT_BYTES: ${MAX_RESULT_BYTES:-10485760}
-      RESULT_COMPRESSION: ${RESULT_COMPRESSION:-gzip}
-      # Required only when REDIS_HOST is set. Generate with:
-      #   openssl rand -base64 32
-      QUEUE_ENCRYPTION_KEY: ${QUEUE_ENCRYPTION_KEY:-}
-    networks:
-    - default
-    - grok-gateway
-networks:
-  grok-gateway:
-    external: true
-    name: grok2api_default
+      PORT: "3000"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_DB: "5"
+      QUEUE_PREFIX: cfcs
+      QUEUE_NAME: cf-clearance-scraper-v1
+      WORKER_CONCURRENCY: "1"
+      QUEUE_MAX_WAITING: "100"
+      QUEUE_WAIT_TIMEOUT_MS: "110000"
+      BROWSER_TIMEOUT_MS: "120000"
+      REQUEST_DEADLINE_MS: "250000"
+      JOB_ATTEMPTS: "2"
+      JOB_BACKOFF_MS: "1000"
+      RESULT_TTL_SECONDS: "60"
+      MAX_RESULT_BYTES: "10485760"
+      RESULT_COMPRESSION: gzip
+      REDIS_MEMORY_REJECT_PERCENT: "85"
+      # LOCAL DEVELOPMENT ONLY. Replace this fixed key everywhere outside local Compose.
+      QUEUE_ENCRYPTION_KEY: "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="
+      CLIENT_KEY: "${CLIENT_KEY:-}"
+      AUTH_TOKEN: "${AUTH_TOKEN:-}"
+      BROWSER_HEADLESS: "false"
+      BROWSER_DISABLE_XVFB: "false"
+      BROWSER_RECYCLE_MAX_JOBS: "10"
+      BROWSER_RECYCLE_HEAP_USED_BYTES: "268435456"
+      BROWSER_RETRY_DELAY_MS: "3000"

@@ -5,9 +5,8 @@ const bodyParser = require('body-parser')
 const cors = require('cors')
 const express = require('express')
 
-const { cfsolveDetails, publicCfsolveFallback } = require('./module/cfsolveErrors')
 const reqValidate = require('./module/reqValidate')
-const { isValidRequestTimeout } = require('./module/requestTimeout')
+const { cfsolveDetails, publicCfsolveFallback } = require('./module/cfsolveErrors')
 
 const PUBLIC_STATUS_CODES = new Set([429, 503, 504, 500])
 const DEFAULT_PUBLIC_MESSAGES = Object.freeze({
@@ -77,20 +76,30 @@ function httpOutcome(statusCode, writableEnded = true) {
     if (statusCode === 429) return 'rejected'
     if (statusCode === 503) return 'unavailable'
     if (statusCode === 504) return 'timeout'
+    if (statusCode >= 400 && statusCode < 500) return 'bad_request'
     return 'failure'
+}
+
+function bodyParseStatus(error) {
+    const statusCode = Number.isInteger(error?.status)
+        ? error.status
+        : error?.statusCode
+    return Number.isInteger(statusCode) && statusCode >= 400 && statusCode < 500
+        ? statusCode
+        : null
 }
 
 function handleBodyParseError(error, req, res, next) {
     if (req.aborted || error?.type === 'request.aborted') return
-    const status = error?.status ?? error?.statusCode
-    if (!Number.isInteger(status) || status < 400 || status >= 500) {
-        next(error)
+    const statusCode = bodyParseStatus(error)
+    if (statusCode !== null) {
+        res.status(statusCode).json({
+            code: statusCode,
+            message: STATUS_CODES[statusCode] || 'Bad Request',
+        })
         return
     }
-    res.status(status).json({
-        code: status,
-        message: STATUS_CODES[status] || 'Bad Request',
-    })
+    next(error)
 }
 
 function createHttpMetricsTracking(metrics) {
@@ -301,16 +310,17 @@ function createApp({
             return
         }
 
+        const requestAbort = createRequestAbortController(req, res)
+        let requestId
+
         const timeoutHeader = req.get('X-Request-Timeout-Ms')
         const requestTimeoutMs = timeoutHeader === undefined ? undefined : Number(timeoutHeader)
         if (timeoutHeader !== undefined && (!/^[0-9]+$/.test(timeoutHeader)
-            || !isValidRequestTimeout(requestTimeoutMs))) {
+            || !Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs <= 0)) {
+            requestAbort.cleanup()
             res.status(400).json({ code: 400, message: 'Invalid X-Request-Timeout-Ms' })
             return
         }
-
-        const requestAbort = createRequestAbortController(req, res)
-        let requestId
 
         try {
             requestId = uuid()
@@ -353,8 +363,6 @@ function createApp({
 
             const statusCode = publicStatus(error)
             if (statusCode !== null) {
-                // Only classified enums and numbers reach the client; native
-                // diagnostics stay in the logs.
                 const errorDetails = cfsolveDetails(error.code, error.errorDetails)
                 const fallback = publicCfsolveFallback(error.fallback)
                 if (statusCode === 429 && error.retryable === true) {
@@ -379,9 +387,7 @@ function createApp({
                     ...(error.code ? { errorCode: error.code } : {}),
                     ...(typeof error.retryable === 'boolean' ? { retryable: error.retryable } : {}),
                     ...(errorDetails ? { errorDetails } : {}),
-                    ...(fallback
-                        ? { fallback, engine_used: fallback.attempted ? 'browser' : 'cfsolve' }
-                        : {}),
+                    ...(fallback ? { fallback, engine_used: fallback.attempted ? 'browser' : 'cfsolve' } : {}),
                 })
                 return
             }
@@ -397,13 +403,8 @@ function createApp({
                 errorCode: 'INTERNAL_ERROR',
             })
             const fallback = publicCfsolveFallback(error?.fallback)
-            res.status(500).json({
-                code: 500,
-                message: 'Internal Server Error',
-                ...(fallback
-                    ? { fallback, engine_used: fallback.attempted ? 'browser' : 'cfsolve' }
-                    : {}),
-            })
+            res.status(500).json({ code: 500, message: 'Internal Server Error',
+                ...(fallback ? { fallback, engine_used: fallback.attempted ? 'browser' : 'cfsolve' } : {}) })
         } finally {
             requestAbort.cleanup()
         }

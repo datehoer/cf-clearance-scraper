@@ -56,10 +56,8 @@ function safeRuntimeSnapshot(getRuntimeSnapshot) {
 
 function runtimeStarted(runtime) {
     return runtime.started
-        && runtime.browserReady
         && runtime.queueReady
         && runtime.queueEventsReady
-        && runtime.workerReady
         && runtime.redis.connected
 }
 

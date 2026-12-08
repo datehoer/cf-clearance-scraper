@@ -45,8 +45,6 @@ test.each([
     ['producer Redis', (_health, runtime) => { runtime.redis.connected = false }],
     ['Queue', (_health, runtime) => { runtime.queueReady = false }],
     ['QueueEvents', (_health, runtime) => { runtime.queueEventsReady = false }],
-    ['Worker', (_health, runtime) => { runtime.workerReady = false }],
-    ['browser', (_health, runtime) => { runtime.browserReady = false }],
 ])('startup remains false until %s is initialized', (_name, makeUnavailable) => {
     const runtime = readyRuntime()
     const health = createHealthState({ getRuntimeSnapshot: () => runtime })
@@ -54,6 +52,19 @@ test.each([
     makeUnavailable(health, runtime)
 
     expect(health.isStarted()).toBe(false)
+})
+
+test('browser worker readiness is diagnostic and does not block VM service readiness', () => {
+    const runtime = readyRuntime({ browserReady: false, workerReady: false })
+    const health = createHealthState({ getRuntimeSnapshot: () => runtime })
+    health.setHttpStarted(true)
+
+    expect(health.isStarted()).toBe(true)
+    expect(health.isReady()).toBe(true)
+    expect(health.snapshot().runtime).toMatchObject({
+        browserReady: false,
+        workerReady: false,
+    })
 })
 
 test('readiness is dynamic, ignores Redis high-water admission, and stops immediately when draining', () => {

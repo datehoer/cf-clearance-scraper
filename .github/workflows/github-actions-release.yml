@@ -1,0 +1,188 @@
+name: Build Release Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag name. Example: v1.0.0"
+        type: string
+        required: true
+      push_release_docker_tag:
+        description: "Push release docker tag. This will trigger ArgoCD deployment."
+        default: "yes"
+        type: choice
+        options:
+          - "yes"
+          - "no"
+      promote_existing_image:
+        description: "Promote the existing immutable image to the release tag without rebuilding."
+        default: "no"
+        type: choice
+        options:
+          - "yes"
+          - "no"
+      source_image_digest:
+        description: "Recorded sha256 digest of the immutable image to promote."
+        default: ""
+        type: string
+        required: false
+
+run-name: "Release build cf-clearance-scraper-${{ github.event.inputs.tag }} by @${{ github.actor }}"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release-artifact:
+    runs-on: self-hosted
+    name: build release artifact
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION != '' && vars.AWS_REGION || 'us-west-2' }}
+      REGISTRY: ${{ vars.AWS_ECR_REGISTRY != '' && vars.AWS_ECR_REGISTRY || '401012427921.dkr.ecr.us-west-2.amazonaws.com' }}
+      PROJECT: atscrawler
+      COMPONENT: cf-clearance-scraper
+      RELEASE_VERSION: ${{ github.event.inputs.tag }}
+      PUSH_RELEASE_DOCKER_TAG: ${{ github.event.inputs.push_release_docker_tag }}
+      PROMOTE_EXISTING_IMAGE: ${{ github.event.inputs.promote_existing_image }}
+    steps:
+      - name: Validate Tag Format
+        run: |
+          if [[ "$RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Tag format is valid. Current: $RELEASE_VERSION"
+          else
+            echo "Invalid tag format. A valid tag format is v1.0.0"
+            exit 1
+          fi
+
+      - name: Validate Promotion Request
+        env:
+          EXPECTED_SOURCE_DIGEST: ${{ github.event.inputs.source_image_digest }}
+        run: |
+          if [ "$PROMOTE_EXISTING_IMAGE" = "yes" ]; then
+            if [ "$PUSH_RELEASE_DOCKER_TAG" != "yes" ]; then
+              echo "::error::Promotion requires push_release_docker_tag=yes"
+              exit 1
+            fi
+            EXPECTED_REF="refs/tags/$COMPONENT-$RELEASE_VERSION"
+            if [ "$GITHUB_REF" != "$EXPECTED_REF" ]; then
+              echo "::error::Promotion must run from $EXPECTED_REF"
+              exit 1
+            fi
+            if ! [[ "$EXPECTED_SOURCE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Promotion requires a valid source_image_digest"
+              exit 1
+            fi
+          fi
+
+      - name: Validate Branch
+        run: |
+          if [ "$PROMOTE_EXISTING_IMAGE" = "yes" ]; then
+            echo "Promotion source ref was validated separately. Current: $GITHUB_REF"
+          elif [[ "$GITHUB_REF" == "refs/heads/main" || "$GITHUB_REF" == "refs/heads/master" ]]; then
+            echo "Branch is allowed. Current: $GITHUB_REF"
+          else
+            echo "Invalid branch for a normal build. Valid branches: main/master. Current: $GITHUB_REF"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate Required Variables
+        run: |
+          if [ -z "$REGISTRY" ]; then
+            echo "::error::Missing repository variable AWS_ECR_REGISTRY"
+            exit 1
+          fi
+
+      - name: ECR Login
+        if: ${{ github.event.inputs.promote_existing_image != 'yes' }}
+        run: |
+          aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$REGISTRY"
+
+      - name: Build and Push Release Image
+        if: ${{ github.event.inputs.promote_existing_image != 'yes' }}
+        run: |
+          TAG_ARGS=(--tag "$REGISTRY/$PROJECT:$COMPONENT-$RELEASE_VERSION")
+          if [ "$PUSH_RELEASE_DOCKER_TAG" = "yes" ]; then
+            TAG_ARGS+=(--tag "$REGISTRY/$PROJECT:$COMPONENT-release")
+          fi
+
+          docker buildx build \
+            --platform linux/amd64 \
+            --file Dockerfile \
+            "${TAG_ARGS[@]}" \
+            --push \
+            .
+
+      - name: Promote Existing Image
+        if: ${{ github.event.inputs.promote_existing_image == 'yes' }}
+        env:
+          EXPECTED_SOURCE_DIGEST: ${{ github.event.inputs.source_image_digest }}
+        run: |
+          SOURCE_TAG="$COMPONENT-$RELEASE_VERSION"
+          RELEASE_TAG="$COMPONENT-release"
+          SOURCE_DIGEST="$(aws ecr describe-images \
+            --region "$AWS_REGION" \
+            --repository-name "$PROJECT" \
+            --image-ids imageTag="$SOURCE_TAG" \
+            --query 'imageDetails[0].imageDigest' \
+            --output text)"
+          if [ "$SOURCE_DIGEST" != "$EXPECTED_SOURCE_DIGEST" ]; then
+            echo "::error::Immutable tag digest differs from the recorded source digest"
+            exit 1
+          fi
+          IMAGE_MANIFEST="$(aws ecr batch-get-image \
+            --region "$AWS_REGION" \
+            --repository-name "$PROJECT" \
+            --image-ids imageDigest="$SOURCE_DIGEST" \
+            --accepted-media-types \
+              application/vnd.oci.image.index.v1+json \
+              application/vnd.oci.image.manifest.v1+json \
+              application/vnd.docker.distribution.manifest.list.v2+json \
+              application/vnd.docker.distribution.manifest.v2+json \
+            --query 'images[0].imageManifest' \
+            --output text)"
+          if [ -z "$SOURCE_DIGEST" ] || [ "$SOURCE_DIGEST" = "None" ] \
+            || [ -z "$IMAGE_MANIFEST" ] || [ "$IMAGE_MANIFEST" = "None" ]; then
+            echo "::error::Immutable source image was not found"
+            exit 1
+          fi
+          aws ecr put-image \
+            --region "$AWS_REGION" \
+            --repository-name "$PROJECT" \
+            --image-tag "$RELEASE_TAG" \
+            --image-manifest "$IMAGE_MANIFEST" >/dev/null
+          RELEASE_DIGEST="$(aws ecr describe-images \
+            --region "$AWS_REGION" \
+            --repository-name "$PROJECT" \
+            --image-ids imageTag="$RELEASE_TAG" \
+            --query 'imageDetails[0].imageDigest' \
+            --output text)"
+          if [ "$RELEASE_DIGEST" != "$SOURCE_DIGEST" ]; then
+            echo "::error::Release digest does not match immutable source digest"
+            exit 1
+          fi
+
+      - name: Push GitHub Tag
+        if: ${{ github.event.inputs.promote_existing_image != 'yes' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          GIT_TAG="$COMPONENT-$RELEASE_VERSION"
+          if git ls-remote --exit-code --tags origin "refs/tags/$GIT_TAG" >/dev/null 2>&1; then
+            echo "Git tag $GIT_TAG already exists. Skip push."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag "$GIT_TAG"
+          git push origin "$GIT_TAG"
+
+      - name: Clean Up
+        if: ${{ github.event.inputs.promote_existing_image != 'yes' }}
+        run: |
+          docker image prune -f || true
+          docker builder prune -f || true
+        continue-on-error: true

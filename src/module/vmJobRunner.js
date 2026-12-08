@@ -1,11 +1,3 @@
-// Bounded in-process admission runner.
-//
-// Ported from Jobright's src/module/vmJobRunner.js: the cfsolve native engine
-// needs exactly the same admission semantics (a hard slot limit, a bounded
-// waiting line, one shared caller deadline) without going through BullMQ.
-// Error codes are kept identical because cfsolveProducer translates
-// QUEUE_FULL/REQUEST_TIMEOUT into CFSOLVE_CAPACITY/CFSOLVE_TIMEOUT.
-
 function serviceError(message, { code, statusCode, retryable }) {
     const error = new Error(message)
     error.code = code
@@ -15,19 +7,19 @@ function serviceError(message, { code, statusCode, retryable }) {
 }
 
 function queueFullError() {
-    return serviceError('The request queue is full', {
+    return serviceError('The VM request queue is full', {
         code: 'QUEUE_FULL', statusCode: 429, retryable: true,
     })
 }
 
 function timeoutError() {
-    return serviceError('The request deadline was exceeded', {
+    return serviceError('The VM request deadline was exceeded', {
         code: 'REQUEST_TIMEOUT', statusCode: 504, retryable: true,
     })
 }
 
 function abortedError() {
-    return serviceError('The request was aborted by the client', {
+    return serviceError('The VM request was aborted by the client', {
         code: 'REQUEST_ABORTED', statusCode: 499, retryable: false,
     })
 }
@@ -36,9 +28,9 @@ function positiveInteger(value, fallback) {
     return Number.isInteger(value) && value > 0 ? value : fallback
 }
 
-function createBoundedJobRunner({ execute, concurrency, maxWaiting, requestTimeoutMs }) {
+function createVmJobRunner({ execute, concurrency, maxWaiting, requestTimeoutMs }) {
     if (typeof execute !== 'function') {
-        throw new TypeError('BoundedJobRunner requires an execute function')
+        throw new TypeError('VmJobRunner requires an execute function')
     }
     const limit = positiveInteger(concurrency, 1)
     const waitingLimit = positiveInteger(maxWaiting, limit)
@@ -141,4 +133,4 @@ function createBoundedJobRunner({ execute, concurrency, maxWaiting, requestTimeo
     return { submit }
 }
 
-module.exports = { createBoundedJobRunner }
+module.exports = { createVmJobRunner }

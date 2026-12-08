@@ -8,6 +8,7 @@ const { Queue, QueueEvents, Worker } = require('bullmq')
 const { createJobProcessor } = require('../src/queue/jobWorker')
 const { createPayloadCodec } = require('../src/queue/payloadCodec')
 const { createResultStore } = require('../src/queue/resultStore')
+const { createRequestMetrics } = require('../src/module/requestMetrics')
 
 const RUN_INTEGRATION = process.env.RUN_REDIS_INTEGRATION === 'true'
 const integrationTest = RUN_INTEGRATION ? test : test.skip
@@ -222,6 +223,55 @@ integrationTest('completes through QueueEvents while Redis stores only encrypted
         })
     }
 })
+
+integrationTest('retains original enqueue age across a real BullMQ retry and backoff', async () => {
+    const { queueName, prefix } = uniqueIdentity('retry-age')
+    const { producerRedis, workerRedis } = await openRedisPair()
+    const codec = createPayloadCodec({ key: TEST_KEY, maxResultBytes: 1024 * 1024 })
+    const resultStore = createResultStore({ redis: producerRedis, codec, prefix, ttlSeconds: 5 })
+    const metrics = createRequestMetrics()
+    const starts = [], createdTimes = []
+    const recordStart = metrics.jobStarted
+    metrics.jobStarted = details => { starts.push(details); recordStart(details) }
+    let executions = 0
+    const executor = { execute: async () => {
+        if (++executions === 1) {
+            await new Promise(resolve => setTimeout(resolve, 50))
+            throw Object.assign(new Error('BROWSER_TIMEOUT'), {
+                code: 'BROWSER_TIMEOUT', statusCode: 504, retryable: true,
+            })
+        }
+        return { token: 'fixture-token', code: 200 }
+    } }
+    const processor = createJobProcessor({ codec, executor, resultStore, redis: workerRedis,
+        prefix, clock: { now: Date.now }, cancelPollMs: 20, browserTimeoutMs: 1000,
+        browserCleanupTimeoutMs: 100, backoffMs: 100, metrics })
+    const queue = new Queue(queueName, { connection: producerRedis, prefix })
+    const queueEvents = new QueueEvents(queueName, { connection: workerRedis, prefix })
+    const worker = new Worker(queueName, job => {
+        createdTimes.push(job.data.createdAt)
+        return processor(job)
+    }, { connection: workerRedis, prefix, concurrency: 1 })
+    worker.on('error', () => {})
+    queueEvents.on('error', () => {})
+    try {
+        await Promise.all([queueEvents.waitUntilReady(), worker.waitUntilReady()])
+        const createdAt = Date.now() - 100
+        const job = await queue.add('retry-age', {
+            payload: await codec.encodePayload({ mode: 'turnstile-min' }),
+            createdAt, deadlineAt: Date.now() + 10000, requestId: 'retry-age-request',
+        }, { attempts: 2, backoff: { type: 'fixed', delay: 100 } })
+        await job.waitUntilFinished(queueEvents, 5000)
+        expect(createdTimes).toEqual([createdAt, createdAt])
+        expect(starts.map(item => item.attempt)).toEqual([1, 2])
+        expect(starts[0].queueWaitMs).toBeGreaterThanOrEqual(100)
+        expect(starts[1].queueWaitMs).toBeGreaterThanOrEqual(starts[0].queueWaitMs + 140)
+        expect(await metrics.render()).toContain('cf_clearance_scraper_queue_wait_seconds_count{mode="turnstile-min",attempt="2"} 1')
+        expect((await queue.getJob(job.id)).data.createdAt).toBe(createdAt)
+    } finally {
+        await cleanupTestResources({ resources: [worker, queueEvents, queue], producerRedis, workerRedis, prefix })
+    }
+}, 10000)
 
 integrationTest('cancels an active encrypted job and does not retain a result', async () => {
     const { queueName, prefix } = uniqueIdentity('cancel')

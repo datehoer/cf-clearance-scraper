@@ -175,7 +175,6 @@ function installLifecycle({
             }
 
             await attempt('health.startDraining', () => health?.startDraining?.())
-            await attempt('runtime.pause', () => runtime?.pause?.())
 
             const serverClose = observeOperation(async () => {
                 const resolvedServer = await Promise.resolve(resolveServer())
@@ -187,6 +186,7 @@ function installLifecycle({
             }
 
             await attempt('waitForInflight', waitForRequests)
+            await attempt('runtime.pause', () => runtime?.pause?.())
             await awaitObserved(serverClose, 'server.close')
             await attempt('runtime.close', () => runtime?.close?.())
 

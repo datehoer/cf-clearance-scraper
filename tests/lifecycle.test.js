@@ -97,13 +97,58 @@ test('shutdown follows the exact order and repeated calls return one promise', a
     await expect(first).resolves.toBeUndefined()
     expect(fixture.calls).toEqual([
         'health.startDraining',
-        'runtime.pause',
         'server.close',
         'waitForInflight',
+        'runtime.pause',
         'runtime.close',
     ])
     expect(fixture.processObject.exitCode).toBeUndefined()
     expect(fixture.forceExit).not.toHaveBeenCalled()
+})
+
+test('starts server close but keeps Worker fetching until accepted requests drain', async () => {
+    const calls = []
+    const requestTracker = createRequestTracker()
+    const completeRequest = requestTracker.begin()
+    const runtime = {
+        pause: jest.fn(async () => { calls.push('runtime.pause') }),
+        close: jest.fn(async () => { calls.push('runtime.close') }),
+    }
+    const server = {
+        close: jest.fn(callback => {
+            calls.push('server.close')
+            callback()
+        }),
+    }
+    const lifecycle = installLifecycle({
+        process: createProcess(),
+        health: {
+            startDraining: jest.fn(() => { calls.push('health.startDraining') }),
+        },
+        runtime,
+        server,
+        requestTracker,
+    })
+
+    const shutdown = lifecycle.shutdown('SIGTERM')
+    try {
+        await waitUntil(() => server.close.mock.calls.length === 1)
+
+        expect(calls).toEqual(['health.startDraining', 'server.close'])
+        expect(requestTracker.inflight()).toBe(1)
+        expect(runtime.pause).not.toHaveBeenCalled()
+    } finally {
+        completeRequest()
+        await shutdown.catch(() => {})
+    }
+    await expect(shutdown).resolves.toBeUndefined()
+
+    expect(calls).toEqual([
+        'health.startDraining',
+        'server.close',
+        'runtime.pause',
+        'runtime.close',
+    ])
 })
 
 test('resolves the server lazily and exposes shutdown state', async () => {
@@ -143,10 +188,10 @@ test('resolves the server lazily and exposes shutdown state', async () => {
     expect(getServer).toHaveBeenCalledTimes(1)
     expect(calls).toEqual([
         'health.startDraining',
-        'runtime.pause',
         'getServer',
         'server.close',
         'waitForInflight',
+        'runtime.pause',
         'runtime.close',
     ])
 })
@@ -196,9 +241,9 @@ test('awaits an async server resolver and closes the late server in shutdown ord
     expect(getServer).toHaveBeenCalledTimes(1)
     expect(calls).toEqual([
         'health.startDraining',
-        'runtime.pause',
         'getServer',
         'waitForInflight',
+        'runtime.pause',
         'server.close',
         'runtime.close',
     ])
@@ -248,18 +293,18 @@ test.each(['resolver', 'server.close'])(
             expect(calls).toEqual(pendingStep === 'resolver'
                 ? [
                     'health.startDraining',
-                    'runtime.pause',
                     'getServer',
                     'waitForInflight',
+                    'runtime.pause',
                     'runtime.close',
                     'forceExit:1',
                 ]
                 : [
                     'health.startDraining',
-                    'runtime.pause',
                     'getServer',
                     'server.close',
                     'waitForInflight',
+                    'runtime.pause',
                     'runtime.close',
                     'forceExit:1',
                 ])
@@ -283,9 +328,9 @@ test('SIGTERM and SIGINT share the idempotent shutdown path and dispose removes 
 
     expect(fixture.calls).toEqual([
         'health.startDraining',
-        'runtime.pause',
         'server.close',
         'waitForInflight',
+        'runtime.pause',
         'runtime.close',
     ])
     expect(fixture.processObject.listenerCount('SIGTERM')).toBe(1)
@@ -335,9 +380,9 @@ test('shutdown continues after every intermediate failure and surfaces the first
     await expect(fixture.lifecycle.shutdown('SIGTERM')).rejects.toBe(firstError)
     expect(calls).toEqual([
         'health.startDraining',
-        'runtime.pause',
         'server.close',
         'waitForInflight',
+        'runtime.pause',
         'runtime.close',
     ])
     expect(fixture.processObject.exitCode).toBe(1)
@@ -384,9 +429,9 @@ test('a signal timeout initiates every cleanup step before force-exiting exactly
         await expect(outcome).resolves.toMatchObject({ code: 'SHUTDOWN_TIMEOUT' })
         expect(calls).toEqual([
             'health.startDraining',
-            'runtime.pause',
             'server.close',
             'waitForInflight',
+            'runtime.pause',
             'runtime.close',
             'forceExit:1',
         ])
@@ -436,9 +481,9 @@ test('a signal cleanup failure uses process.exit after continuing cleanup', asyn
 
     expect(calls).toEqual([
         'health.startDraining',
-        'runtime.pause',
         'server.close',
         'waitForInflight',
+        'runtime.pause',
         'runtime.close',
         'process.exit:1',
     ])
@@ -480,9 +525,9 @@ test('the total grace bounds shutdown, still initiates remaining cleanup, and ob
         await expect(shutdown).rejects.toMatchObject({ code: 'SHUTDOWN_TIMEOUT' })
         expect(calls).toEqual([
             'health.startDraining',
-            'runtime.pause',
             'server.close',
             'waitForInflight',
+            'runtime.pause',
             'runtime.close',
         ])
 

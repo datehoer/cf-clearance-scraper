@@ -1,3 +1,11 @@
+function redisUnavailableError() {
+    const error = new Error('REDIS_UNAVAILABLE')
+    error.code = 'REDIS_UNAVAILABLE'
+    error.statusCode = 503
+    error.retryable = true
+    return error
+}
+
 function createResultStore({ redis, codec, prefix, ttlSeconds, metrics }) {
     function resultKey(jobId) {
         return `${prefix}:result:${jobId}`
@@ -6,7 +14,12 @@ function createResultStore({ redis, codec, prefix, ttlSeconds, metrics }) {
     async function put(jobId, result) {
         const key = resultKey(jobId)
         const envelope = await codec.encodeResult(result)
-        await redis.set(key, JSON.stringify(envelope), 'EX', ttlSeconds)
+        const serializedEnvelope = JSON.stringify(envelope)
+        try {
+            await redis.set(key, serializedEnvelope, 'EX', ttlSeconds)
+        } catch (_error) {
+            throw redisUnavailableError()
+        }
         try {
             metrics?.observeResultBytes?.(envelope.originalBytes)
         } catch (_error) {

@@ -66,6 +66,9 @@ function createJobProcessor({
     prefix,
     clock,
     cancelPollMs,
+    browserTimeoutMs = 0,
+    browserCleanupTimeoutMs = 0,
+    backoffMs = 0,
     metrics,
     logger,
 }) {
@@ -106,6 +109,19 @@ function createJobProcessor({
         let executionStartedAt = null
         let executionMs
         let outcome = 'failure'
+        const retryBudgetMs = browserTimeoutMs + browserCleanupTimeoutMs
+
+        function retryBudget(stage, requiredBudgetMs) {
+            const remainingBudgetMs = Math.max(0, deadlineAt - clock.now())
+            const decision = remainingBudgetMs >= requiredBudgetMs ? 'allowed' : 'rejected'
+            const details = { mode, attempt, stage, decision, remainingBudgetMs, requiredBudgetMs }
+            safely(() => metrics?.retryBudget?.(details))
+            safely(() => logger?.info?.({
+                event: 'worker_retry_budget', requestId: job.data.requestId,
+                jobId: job.id, ...details,
+            }))
+            return decision === 'allowed'
+        }
         const stopPromise = new Promise(resolve => {
             resolveStop = resolve
         })
@@ -123,6 +139,7 @@ function createJobProcessor({
                 errorCode: failure.code,
                 error: failure,
             }))
+            safely(() => metrics?.jobFailed?.({ mode: 'unknown', attempt, errorCode: failure.code }))
             safely(() => finishWorker({
                 mode: 'unknown',
                 attempt,
@@ -217,18 +234,14 @@ function createJobProcessor({
                 .catch(() => {})
         }
 
+        const abort = () => stopWith(signal.reason instanceof Error ? signal.reason : cancellationError())
+        signal?.addEventListener('abort', abort, { once: true })
+        if (signal?.aborted) abort()
+
         deadlineTimer = setTimeout(
             () => stopWith(timeoutError()),
             Math.max(0, deadlineAt - clock.now()),
         )
-
-        // The fair dispatcher aborts this signal when the lease is lost or the
-        // worker is draining, so a cancelled job stops its browser work.
-        const abortFromLease = () => stopWith(
-            signal?.reason instanceof Error ? signal.reason : cancellationError(),
-        )
-        signal?.addEventListener('abort', abortFromLease, { once: true })
-        if (signal?.aborted) abortFromLease()
 
         try {
             let decodedData
@@ -243,7 +256,9 @@ function createJobProcessor({
 
             mode = decodedData?.mode
             queueWaitMs = observedDuration(job.data.createdAt)
+            const remainingBudgetMs = Math.max(0, deadlineAt - clock.now())
             safely(() => metrics?.jobStarted?.({ mode, attempt, queueWaitMs }))
+            safely(() => metrics?.observeRemainingBudget?.({ mode, attempt, remainingBudgetMs }))
             safely(() => logger?.info?.({
                 event: 'worker_job_started',
                 requestId: job.data.requestId,
@@ -251,16 +266,30 @@ function createJobProcessor({
                 mode,
                 attempt,
                 queueWaitMs,
+                remainingBudgetMs,
+                deadlineAt,
             }))
 
             await readCancellation()
             throwIfStopped()
+            // A delayed retry may spend its remaining budget back in the queue.
+            // Check again before acquiring any browser resources.
+            if (attempt > 1 && !retryBudget('before_execution', retryBudgetMs)) {
+                throw serviceError('Insufficient time remaining for a retry', {
+                    code: 'RETRY_BUDGET_EXHAUSTED', statusCode: 504,
+                })
+            }
             polling = true
             scheduleCancellationPoll()
 
             executionStartedAt = observedNow()
             const result = await waitForOutcome(
-                observeOperation(() => executor.execute(decodedData, { signal: controller.signal })),
+                observeOperation(() => executor.execute(decodedData, {
+                    signal: controller.signal,
+                    requestId: job.data.requestId,
+                    jobId: job.id,
+                    attempt,
+                })),
             )
             executionMs = observedDuration(executionStartedAt)
 
@@ -304,8 +333,23 @@ function createJobProcessor({
             }))
             return resultMetadata
         } catch (error) {
+            if (executionMs === undefined && executionStartedAt !== null) {
+                executionMs = observedDuration(executionStartedAt)
+            }
             if (persisted && stopError !== null) startRemoval()
-            const failure = asBullMqError(stopError || error)
+            let failure = stopError || error
+            const errorCode = failure?.code
+            const attempts = Number(job.opts?.attempts) || 1
+            const retryDelayMs = (Number(job.opts?.backoff?.delay) || backoffMs)
+                * (job.opts?.backoff?.type === 'fixed' ? 1 : 2 ** (attempt - 1))
+            if (stopError === null && failure?.retryable === true && attempt < attempts
+                && !retryBudget('after_failure', retryBudgetMs + retryDelayMs)) {
+                failure = serviceError('Insufficient time remaining for a retry', {
+                    code: 'RETRY_BUDGET_EXHAUSTED', statusCode: 504,
+                })
+            }
+            failure = asBullMqError(failure)
+            safely(() => metrics?.jobFailed?.({ mode, attempt, errorCode }))
             safely(() => logger?.error?.({
                 event: 'worker_job_failed',
                 requestId: job?.data?.requestId,
@@ -317,13 +361,15 @@ function createJobProcessor({
                 totalMs: observedDuration(job.data.createdAt),
                 outcome: 'failure',
                 errorCode: failure?.code,
+                lastErrorCode: errorCode,
+                remainingBudgetMs: Math.max(0, deadlineAt - clock.now()),
                 error: failure,
             }))
             throw failure
         } finally {
             stopCancellationPolling()
+            signal?.removeEventListener('abort', abort)
             if (deadlineTimer !== null) clearTimeout(deadlineTimer)
-            signal?.removeEventListener('abort', abortFromLease)
             if (cancelPollPromise !== null) cancelPollPromise.catch(() => {})
             if (executionMs === undefined && executionStartedAt !== null) {
                 executionMs = observedDuration(executionStartedAt)

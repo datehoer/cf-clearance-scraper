@@ -1,7 +1,7 @@
 const { EventEmitter } = require('node:events')
 const { PassThrough } = require('node:stream')
 const { createCfsolveSource } = require('../src/endpoints/cfsolveSource')
-const { createMetrics } = require('../src/module/metrics')
+const { createRequestMetrics } = require('../src/module/requestMetrics')
 
 const url = 'https://jobs.example.test/jobs/1'
 const cookie = 'cf_clearance=fixture-token; Path=/; Secure'
@@ -155,7 +155,7 @@ test('cancelling a cache waiter does not cancel the acquisition owner', async ()
 })
 
 test('records bounded cache events without a hostname or cookie label', async () => {
-    const f = fixture(); const metrics = createMetrics()
+    const f = fixture(); const metrics = createRequestMetrics()
     const p1 = f.endpoint({ url }, { metrics }); f.reply(0, { session: f.session() }); await p1
     const p2 = f.endpoint({ url }, { metrics }); f.reply(1); await p2
     const text = await metrics.render()

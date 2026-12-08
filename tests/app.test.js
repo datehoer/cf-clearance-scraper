@@ -4,7 +4,6 @@ const { EventEmitter } = require('node:events')
 const request = require('supertest')
 
 const { createApp } = require('../src/app')
-const { createMetrics } = require('../src/module/metrics')
 const { main } = require('../src/index')
 const { installLifecycle: installDefaultLifecycle } = require('../src/module/lifecycle')
 
@@ -64,6 +63,22 @@ function publicError({ statusCode, message, code, retryable = false }) {
     return Object.assign(new Error(message), { statusCode, code, retryable })
 }
 
+test('passes the caller timeout header to the queue deadline option', async () => {
+    const f = createFixture()
+    await request(f.app).post('/cf-clearance-scraper')
+        .set('X-Request-Timeout-Ms', '5000')
+        .send({mode:'turnstile-min',url:'https://example.test'}).expect(200)
+    expect(f.producer.submit).toHaveBeenCalledWith(expect.any(Object),
+        expect.objectContaining({requestTimeoutMs:5000}))
+})
+
+test.each(['0','-1','1.5','NaN','Infinity','9007199254740992','12, 13'])('rejects invalid caller timeout %s before enqueue', async value => {
+    const f = createFixture()
+    await request(f.app).post('/cf-clearance-scraper').set('X-Request-Timeout-Ms',value)
+        .send({mode:'turnstile-min',url:'https://example.test'}).expect(400)
+    expect(f.producer.submit).not.toHaveBeenCalled()
+})
+
 async function waitUntil(predicate, attempts = 100) {
     for (let attempt = 0; attempt < attempts; attempt += 1) {
         if (predicate()) return
@@ -109,26 +124,6 @@ function close(server) {
         })
     })
 }
-
-test('passes the caller timeout as a submission option', async () => {
-    const fixture = createFixture()
-    const body = { mode: 'source', url: 'https://example.test' }
-    await request(fixture.app).post('/cf-clearance-scraper')
-        .set('X-Request-Timeout-Ms', '5000').send(body).expect(200)
-    expect(fixture.producer.submit).toHaveBeenCalledWith(body,
-        expect.objectContaining({ requestTimeoutMs: 5000 }))
-})
-
-test.each(['0', '-1', '1.5', '1e2', '9007199254740992', '12, 13'])(
-    'rejects invalid timeout header %s before submission', async value => {
-        const fixture = createFixture()
-        await request(fixture.app).post('/cf-clearance-scraper')
-            .set('X-Request-Timeout-Ms', value)
-            .send({ mode: 'source', url: 'https://example.test' })
-            .expect(400, { code: 400, message: 'Invalid X-Request-Timeout-Ms' })
-        expect(fixture.producer.submit).not.toHaveBeenCalled()
-    },
-)
 
 test('passes a generated requestId and AbortSignal only to producer.submit', async () => {
     const fixture = createFixture()
@@ -181,7 +176,7 @@ test('passes through a successful result using its response code', async () => {
 
     await request(fixture.app)
         .post('/cf-clearance-scraper')
-        .send({ url: 'https://example.com', mode: 'turnstile-min', siteKey: 'test-site-key' })
+        .send({ url: 'https://example.com', mode: 'turnstile-min' })
         .expect(201, result)
 })
 
@@ -221,22 +216,43 @@ test.each([
     const response = await request(fixture.app)
         .post('/cf-clearance-scraper')
         .send({ url: 'https://example.com', mode: 'source' })
-        .expect(statusCode)
-
-    // The public error contract also reports the classified error code and
-    // retryability, so assert the documented fields instead of exact equality.
-    expect(response.body).toMatchObject({
-        code: statusCode,
-        message,
-        ...(code === undefined ? {} : { errorCode: code }),
-        retryable,
-    })
+        .expect(statusCode, { code: statusCode, message, ...(code ? { errorCode: code } : {}), retryable })
 
     if (statusCode === 429 && retryable) {
         expect(response.headers['retry-after']).toBe('1')
     } else {
         expect(response.headers['retry-after']).toBeUndefined()
     }
+})
+
+test('returns and logs the specific VM failure through the HTTP endpoint', async () => {
+    const { PassThrough } = require('node:stream')
+    const { createAwsWafVmSession } = require('../src/endpoints/awsWafVmSession')
+    const { createLogger } = require('../src/module/logger')
+    const reason = 'AWS WAF signal identifier was not found'
+    const entries = []
+    const endpoint = createAwsWafVmSession({ spawn: () => {
+        const child = new EventEmitter()
+        child.stdin = new PassThrough()
+        child.stdout = new PassThrough()
+        child.stderr = new PassThrough()
+        child.kill = jest.fn()
+        setImmediate(() => {
+            child.stdout.end(JSON.stringify({ ok: false, error: reason }))
+            child.emit('close', 1)
+        })
+        return child
+    } })
+    const fixture = createFixture({
+        producer: { submit: data => endpoint(data, { timeoutMs: 1000 }) },
+        logger: createLogger({ writer: line => entries.push(JSON.parse(line)) }),
+    })
+    await request(fixture.app).post('/cf-clearance-scraper')
+        .send({ url: 'https://example.com', mode: 'waf-session', engine: 'vm' })
+        .expect(500, { code: 500, errorCode: 'AWS_WAF_VM_FAILED', message: reason, retryable: true })
+    expect(entries).toContainEqual(expect.objectContaining({
+        event: 'http_request_failed', message: reason, errorCode: 'AWS_WAF_VM_FAILED',
+    }))
 })
 
 test('does not set Retry-After for a non-retryable 429', async () => {
@@ -323,19 +339,29 @@ test('records the final HTTP status when the optional metrics hook exists', asyn
     }))
 })
 
-test.each([404, 410])('counts HTTP %i separately from service failures', async statusCode => {
-    const metrics = createMetrics()
+test.each([404, 410])('separates target HTTP %i from service failures', async statusCode => {
+    const result = { code: statusCode, source: '<html>Position unavailable</html>' }
     const fixture = createFixture({
-        metrics,
-        producer: { submit: jest.fn().mockResolvedValue({ code: statusCode }) },
+        producer: { submit: jest.fn().mockResolvedValue(result) },
     })
-    await request(fixture.app).post('/cf-clearance-scraper')
-        .send({ mode: 'source', url: 'https://example.test' })
-        .expect(statusCode, { code: statusCode })
-    expect(metrics.render()).toContain('cfcs_requests_total{mode="source",outcome="not_found"} 1')
+
+    await request(fixture.app)
+        .post('/cf-clearance-scraper')
+        .send({ url: 'https://example.com/closed-job', mode: 'source' })
+        .expect(statusCode, result)
+
+    expect(fixture.finishHttpRequest).toHaveBeenCalledTimes(1)
+    expect(fixture.finishHttpRequest).toHaveBeenCalledWith({
+        statusCode,
+        mode: 'source',
+        outcome: 'not_found',
+    })
     expect(fixture.logger.info).toHaveBeenCalledWith(expect.objectContaining({
-        event: 'http_request_completed', statusCode, outcome: 'not_found',
+        event: 'http_request_completed',
+        statusCode,
+        outcome: 'not_found',
     }))
+    expect(fixture.logger.error).not.toHaveBeenCalled()
 })
 
 test('records and logs a classified HTTP failure without sensitive request data', async () => {
@@ -355,7 +381,7 @@ test('records and logs a classified HTTP failure without sensitive request data'
         .send({
             url: 'https://example.test/private?token=secret',
             mode: 'source',
-            proxy: { host: 'proxy.local', port: 8080, password: 'proxy-secret' },
+            proxy: { password: 'proxy-secret' },
         })
         .expect(504)
 
@@ -392,6 +418,56 @@ test('starts trackers before parsing and counts malformed JSON as bad_request', 
     expect(fixture.metrics.startHttpRequest).toHaveBeenCalledTimes(1)
     expect(fixture.finishHttpRequest).toHaveBeenCalledWith({
         statusCode: 400,
+        mode: undefined,
+        outcome: 'bad_request',
+    })
+    expect(fixture.producer.submit).not.toHaveBeenCalled()
+})
+
+test('preserves an oversized JSON parser failure as a safe HTTP 413', async () => {
+    const complete = jest.fn()
+    const fixture = createFixture({
+        requestTracker: { begin: jest.fn(() => complete) },
+    })
+    const oversizedBody = JSON.stringify({
+        url: 'https://example.com',
+        mode: 'source',
+        padding: 'x'.repeat(100 * 1024),
+    })
+    expect(Buffer.byteLength(oversizedBody)).toBeGreaterThan(100 * 1024)
+
+    await request(fixture.app)
+        .post('/cf-clearance-scraper')
+        .set('content-type', 'application/json')
+        .send(oversizedBody)
+        .expect(413, { code: 413, message: 'Payload Too Large' })
+
+    expect(fixture.requestTracker.begin).toHaveBeenCalledTimes(1)
+    expect(complete).toHaveBeenCalledTimes(1)
+    expect(fixture.finishHttpRequest).toHaveBeenCalledWith({
+        statusCode: 413,
+        mode: undefined,
+        outcome: 'bad_request',
+    })
+    expect(fixture.producer.submit).not.toHaveBeenCalled()
+})
+
+test('preserves an unsupported JSON charset as a safe HTTP 415', async () => {
+    const complete = jest.fn()
+    const fixture = createFixture({
+        requestTracker: { begin: jest.fn(() => complete) },
+    })
+
+    await request(fixture.app)
+        .post('/cf-clearance-scraper')
+        .set('content-type', 'application/json; charset=iso-8859-1')
+        .send('{}')
+        .expect(415, { code: 415, message: 'Unsupported Media Type' })
+
+    expect(fixture.requestTracker.begin).toHaveBeenCalledTimes(1)
+    expect(complete).toHaveBeenCalledTimes(1)
+    expect(fixture.finishHttpRequest).toHaveBeenCalledWith({
+        statusCode: 415,
         mode: undefined,
         outcome: 'bad_request',
     })
@@ -594,6 +670,31 @@ test('serves asynchronous metrics through the injected facade', async () => {
     expect(fixture.metrics.render).toHaveBeenCalledTimes(1)
 })
 
+test('keeps non-parser handler status fields behind the generic 500 boundary', async () => {
+    const internalError = Object.assign(new Error('private metrics failure'), {
+        status: 418,
+        statusCode: 418,
+    })
+    const fixture = createFixture({
+        metrics: {
+            contentType: 'text/plain; version=0.0.4; charset=utf-8',
+            render: jest.fn().mockRejectedValue(internalError),
+        },
+    })
+
+    await request(fixture.app)
+        .get('/metrics')
+        .expect(500, { code: 500, message: 'Internal Server Error' })
+
+    expect(fixture.logger.error).toHaveBeenCalledWith({
+        event: 'http_handler_failed',
+        statusCode: 500,
+        outcome: 'failure',
+        errorCode: 'INTERNAL_ERROR',
+    })
+    expect(JSON.stringify(fixture.logger.error.mock.calls)).not.toContain('private metrics')
+})
+
 test('importing the bootstrap does not construct a runtime, app, or server', () => {
     jest.resetModules()
     const createQueueRuntime = jest.fn()
@@ -687,7 +788,7 @@ test('bootstrap starts the runtime before creating and listening to the app', as
             runtime,
             health,
             requestTracker,
-            graceMs: 195000,
+            graceMs: 270000,
         })
         expect(options.getServer()).toBeNull()
         return lifecycle
@@ -944,7 +1045,7 @@ test('SIGTERM closes a stalled runtime startup before grace without waiting for 
         processObject.emit('SIGTERM')
         await jest.advanceTimersByTimeAsync(0)
         const closeCallsBeforeGrace = runtime.close.mock.calls.length
-        await jest.advanceTimersByTimeAsync(195000)
+        await jest.advanceTimersByTimeAsync(270000)
         await jest.advanceTimersByTimeAsync(0)
 
         expect(closeCallsBeforeGrace).toBe(1)
@@ -1072,7 +1173,7 @@ test('SIGTERM during pending listen bounds a non-settling late server close', as
         processObject.emit('SIGTERM')
         resolveListen(server)
         await jest.advanceTimersByTimeAsync(0)
-        await jest.advanceTimersByTimeAsync(195000)
+        await jest.advanceTimersByTimeAsync(270000)
         await jest.advanceTimersByTimeAsync(0)
 
         expect(runtime.close).toHaveBeenCalledTimes(1)
@@ -1244,7 +1345,7 @@ test('startup failure with a non-settling server close remains grace-bounded', a
         await jest.advanceTimersByTimeAsync(0)
         expect(server.close).toHaveBeenCalledTimes(1)
 
-        await jest.advanceTimersByTimeAsync(195000)
+        await jest.advanceTimersByTimeAsync(270000)
         await jest.advanceTimersByTimeAsync(0)
 
         expect(observed.settled).toBe(true)
@@ -1416,7 +1517,7 @@ test('bootstrap creates owned health and request tracker defaults through inject
     expect(installLifecycle).toHaveBeenCalledWith(expect.objectContaining({
         health,
         requestTracker,
-        graceMs: 195000,
+        graceMs: 270000,
     }))
     expect(health.setHttpStarted).toHaveBeenCalledWith(true)
     expect(handles).toEqual(expect.objectContaining({ health, requestTracker }))

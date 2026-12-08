@@ -4,9 +4,9 @@ const request = require('supertest')
 const validate = require('../src/module/reqValidate')
 const { createCfsolveSource } = require('../src/endpoints/cfsolveSource')
 const { createJobExecutor } = require('../src/module/jobExecutor')
-const { createBoundedJobRunner } = require('../src/module/boundedJobRunner')
+const { createVmJobRunner } = require('../src/module/vmJobRunner')
 const { createApp } = require('../src/app')
-const { createMetrics } = require('../src/module/metrics')
+const { createRequestMetrics } = require('../src/module/requestMetrics')
 
 const url = 'https://careers.cognizant.com/global-en/jobs'
 const data = { url, mode: 'source', engine: 'cfsolve' }
@@ -142,7 +142,7 @@ test('aborting kills the native process and retains its slot until process close
     const replacement = fixture()
     f.spawn.mockReturnValueOnce(f.child).mockReturnValueOnce(replacement.child)
     const controller = new AbortController()
-    const runner = createBoundedJobRunner({ execute: f.endpoint, concurrency: 1, maxWaiting: 1, requestTimeoutMs: 1000 })
+    const runner = createVmJobRunner({ execute: f.endpoint, concurrency: 1, maxWaiting: 1, requestTimeoutMs: 1000 })
     const first = runner.submit(data, { signal: controller.signal })
     await Promise.resolve()
     const queued = runner.submit(data)
@@ -216,7 +216,7 @@ test('the outer deadline kills execution and is counted as a timeout', async () 
     jest.useFakeTimers()
     const f = fixture()
     const metrics = { observeCfsolveExecution: jest.fn() }
-    const runner = createBoundedJobRunner({ execute: (input, lifecycle) => f.endpoint(input, { ...lifecycle, metrics }),
+    const runner = createVmJobRunner({ execute: (input, lifecycle) => f.endpoint(input, { ...lifecycle, metrics }),
         concurrency: 1, maxWaiting: 1, requestTimeoutMs: 1000 })
     const result = runner.submit(data, { requestTimeoutMs: 20 })
     const assertion = expect(result).rejects.toMatchObject({ code: 'REQUEST_TIMEOUT', statusCode: 504 })
@@ -231,10 +231,10 @@ test('the outer deadline kills execution and is counted as a timeout', async () 
 
 test('HTTP authentication, target status and native metrics use the real application path', async () => {
     const f = fixture()
-    const metrics = createMetrics()
+    const metrics = createRequestMetrics()
     const executor = createJobExecutor({ browserManager: { getBrowser: () => { throw new Error('unused') } },
         metrics, endpoints: { cfsolveSource: f.endpoint } })
-    const producer = createBoundedJobRunner({ execute: (input, lifecycle) => executor.execute(input, lifecycle),
+    const producer = createVmJobRunner({ execute: (input, lifecycle) => executor.execute(input, lifecycle),
         concurrency: 1, maxWaiting: 1, requestTimeoutMs: 1000 })
     const app = createApp({ config: { clientKey: 'fixture-key' }, producer,
         health: {}, metrics, logger: { info() {}, error() {} }, requestTracker: { begin: () => () => {} } })

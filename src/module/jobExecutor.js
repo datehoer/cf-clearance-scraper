@@ -1,10 +1,8 @@
-const { limitRequestTimeout } = require('./requestTimeout')
-
 const MODE_DISPATCH = Object.freeze({
     source: Object.freeze({
         endpoint: 'getSource',
         requiresBrowser: true,
-        formatResult: source => ({ source, code: 200 }),
+        formatResult: result => result,
     }),
     'turnstile-min': Object.freeze({
         endpoint: 'solveTurnstileMin',
@@ -19,27 +17,24 @@ const MODE_DISPATCH = Object.freeze({
     'waf-session': Object.freeze({
         endpoint: 'wafSession',
         requiresBrowser: true,
-        formatResult: ({ cookies, headers }) => ({ cookies, headers, code: 200 }),
+        formatResult: ({ cookies, headers }) => ({
+            cookies, headers, engine_used: 'browser', code: 200,
+        }),
     }),
 })
 
-// The native source engine fetches HTML without a browser, so it must not
-// acquire, or wait for, the shared browser. Its own deadline already covers
-// the caller's budget.
-const CFSOLVE_SOURCE_DISPATCH = Object.freeze({
-    endpoint: 'cfsolveSource',
-    requiresBrowser: false,
-    formatResult: result => ({ ...result, engine_used: 'cfsolve' }),
-})
-
-// The AWS WAF engine solves the challenge in a short-lived child process, so it
-// needs neither the browser nor browser readiness.
 const AWS_WAF_VM_DISPATCH = Object.freeze({
     endpoint: 'awsWafVmSession',
     requiresBrowser: false,
     formatResult: ({ cookies, headers }) => ({
         cookies, headers, engine_used: 'vm', code: 200,
     }),
+})
+
+const CFSOLVE_SOURCE_DISPATCH = Object.freeze({
+    endpoint: 'cfsolveSource',
+    requiresBrowser: false,
+    formatResult: result => ({ ...result, engine_used: 'cfsolve' }),
 })
 
 function resolveDispatch(jobData) {
@@ -106,27 +101,100 @@ function unknownExecutionError(cause) {
     })
 }
 
-function createJobExecutor({ browserManager, browserTimeoutMs, endpoints, metrics }) {
-    async function execute(jobData, { signal, requestId, requestTimeoutMs } = {}) {
+function browserNotReadyError(cause) {
+    return serviceError('Browser is not ready', {
+        code: 'BROWSER_NOT_READY',
+        statusCode: 503,
+        retryable: true,
+        cause,
+    })
+}
+
+function isBrowserUnavailable(capturedBrowser, browserManager) {
+    try {
+        if (capturedBrowser?.isConnected?.() === false) return true
+    } catch {
+        // Fall back to manager readiness when the browser handle cannot be inspected.
+    }
+
+    try {
+        return browserManager.isReady() === false
+    } catch {
+        return false
+    }
+}
+
+function createJobExecutor({
+    browserManager,
+    browserTimeoutMs,
+    browserCleanupTimeoutMs,
+    metrics,
+    logger,
+    endpoints,
+}) {
+    async function execute(jobData, { signal, requestId, jobId, attempt, timeoutMs } = {}) {
         const dispatch = resolveDispatch(jobData)
         if (!dispatch) throw unsupportedModeError(jobData?.mode)
 
+        let capturedBrowser
+        let browserAcquired = false
         try {
-            const options = {
+            const lifecycle = {
                 signal,
-                timeoutMs: dispatch.requiresBrowser
-                    ? limitRequestTimeout(browserTimeoutMs, requestTimeoutMs)
-                    : requestTimeoutMs,
+                timeoutMs: dispatch === CFSOLVE_SOURCE_DISPATCH ? timeoutMs : browserTimeoutMs,
             }
-            if (dispatch.requiresBrowser) options.browser = browserManager.getBrowser()
-            if (requestId !== undefined) options.requestId = requestId
-            if (metrics !== undefined) options.metrics = metrics
-            const result = await endpoints[dispatch.endpoint](jobData, options)
+            if (metrics !== undefined) lifecycle.metrics = metrics
+            if (dispatch.requiresBrowser && ['source', 'turnstile-min', 'turnstile-max'].includes(jobData.mode) && (logger || metrics)) {
+                let recorded = false
+                lifecycle.onDiagnostics = diagnostics => {
+                    if (recorded) return
+                    recorded = true
+                    try {
+                        metrics?.observeTokenExecution?.({ ...diagnostics, mode: jobData.mode, attempt })
+                    } catch (_error) {} // Diagnostics must not affect execution or the log.
+                    try {
+                        logger?.info?.({
+                            ...diagnostics,
+                            event: jobData.mode === 'source' ? 'source_navigation_finished' : 'token_execution_finished',
+                            url: jobData.url,
+                            requestId,
+                            jobId,
+                            attempt,
+                            mode: jobData.mode,
+                            outcome: diagnostics.errorCode || (jobData.mode !== 'source'
+                                && diagnostics.stage !== 'completed') ? 'failure' : 'success',
+                        })
+                    } catch (_error) {}
+                }
+            }
+            if (dispatch.requiresBrowser) {
+                capturedBrowser = browserManager.getBrowser()
+                browserAcquired = true
+                lifecycle.browser = capturedBrowser
+                if (Number.isFinite(browserCleanupTimeoutMs)) {
+                    lifecycle.cleanupTimeoutMs = browserCleanupTimeoutMs
+                }
+                if (metrics !== undefined) lifecycle.metrics = metrics
+                if (typeof browserManager.trackPendingOperation === 'function') {
+                    lifecycle.onOperationDetached = pendingOperation => {
+                        browserManager.trackPendingOperation(pendingOperation)
+                    }
+                }
+                if (typeof browserManager.requestRecycle === 'function') {
+                    lifecycle.onCleanupTimeout = (_resource, pendingOperation) => {
+                        browserManager.requestRecycle('cleanup_timeout', pendingOperation)
+                    }
+                }
+            }
+            const result = await endpoints[dispatch.endpoint](jobData, lifecycle)
             return dispatch.formatResult(result)
         } catch (error) {
             if (isClassifiedError(error)) throw error
             const knownError = normalizeKnownError(error)
             if (knownError) throw knownError
+            if (browserAcquired && isBrowserUnavailable(capturedBrowser, browserManager)) {
+                throw browserNotReadyError(error)
+            }
             throw unknownExecutionError(error)
         }
     }

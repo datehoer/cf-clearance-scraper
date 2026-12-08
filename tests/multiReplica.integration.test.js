@@ -55,12 +55,53 @@ function uniqueConfig(label, workerConcurrency = 6) {
 
 function fakeBrowserManager() {
     let ready = false
+    const readyListeners = new Set()
+
+    function publishReady(value) {
+        ready = value
+        for (const listener of [...readyListeners]) listener(value)
+    }
+
     return {
-        async start() { ready = true },
+        async start() { publishReady(true) },
         isReady() { return ready },
-        async close() { ready = false },
+        onReadyChange(listener) {
+            readyListeners.add(listener)
+            let subscribed = true
+            return () => {
+                if (!subscribed) return
+                subscribed = false
+                readyListeners.delete(listener)
+            }
+        },
+        async close() {
+            publishReady(false)
+            readyListeners.clear()
+        },
     }
 }
+
+test('fake browser manager publishes state-first readiness and clears terminal listeners', async () => {
+    const manager = fakeBrowserManager()
+    const transitions = []
+    const removedTransitions = []
+    manager.onReadyChange(ready => {
+        transitions.push({ ready, observedReady: manager.isReady() })
+    })
+    const unsubscribe = manager.onReadyChange(ready => removedTransitions.push(ready))
+
+    await manager.start()
+    unsubscribe()
+    unsubscribe()
+    await manager.close()
+    await manager.start()
+
+    expect(transitions).toEqual([
+        { ready: true, observedReady: true },
+        { ready: false, observedReady: false },
+    ])
+    expect(removedTransitions).toEqual([true])
+})
 
 function createTrackedRuntime({ config, pod, execute, onQueue }) {
     class TrackedQueue extends Queue {
@@ -221,7 +262,7 @@ integrationTest('runs 18 simultaneous jobs across three runtimes without exceedi
 
     try {
         await Promise.all(runtimes.map(runtime => runtime.start()))
-        expect(producerQueues.map(queue => queue.listenerCount('closing'))).toEqual([0, 0, 0])
+        expect(producerQueues.map(queue => queue.listenerCount('closing'))).toEqual([0, 0, 0, 0, 0, 0])
         submissions = Array.from({ length: 18 }, (_value, index) => (
             runtimes[0].producer.submit(
                 { mode: 'source', marker: index },
@@ -231,8 +272,8 @@ integrationTest('runs 18 simultaneous jobs across three runtimes without exceedi
 
         await waitFor(() => [...activity.values()]
             .reduce((sum, state) => sum + state.active, 0) === 18)
-        expect(producerQueues).toHaveLength(3)
-        expect(producerQueues.map(queue => queue.listenerCount('closing'))).toEqual([18, 0, 0])
+        expect(producerQueues).toHaveLength(6)
+        expect(producerQueues.map(queue => queue.listenerCount('closing'))).toEqual([0, 18, 0, 0, 0, 0])
         for (const state of activity.values()) expect(state.peak).toBeLessThanOrEqual(6)
         expect([...activity.values()].reduce((sum, state) => sum + state.active, 0)).toBe(18)
 
@@ -241,7 +282,7 @@ integrationTest('runs 18 simultaneous jobs across three runtimes without exceedi
         expect(results).toHaveLength(18)
         expect(new Set(results.map(result => result.marker)).size).toBe(18)
         expect([...activity.values()].reduce((sum, state) => sum + state.completed, 0)).toBe(18)
-        expect(producerQueues.map(queue => queue.listenerCount('closing'))).toEqual([0, 0, 0])
+        expect(producerQueues.map(queue => queue.listenerCount('closing'))).toEqual([0, 0, 0, 0, 0, 0])
         for (const state of activity.values()) expect(state.peak).toBeLessThanOrEqual(6)
     } finally {
         gate.resolve()

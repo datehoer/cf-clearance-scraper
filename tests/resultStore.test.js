@@ -28,6 +28,58 @@ test('stores with TTL and consumes once', async () => {
     expect(codec.decodeResult).toHaveBeenCalledTimes(1)
 })
 
+test('classifies Redis result-write failures without exposing connection details', async () => {
+    const redisFailure = new Error(
+        'SET redis://user:secret@redis.internal:6379/5 failed',
+    )
+    const redis = { set: jest.fn().mockRejectedValue(redisFailure) }
+    const codec = {
+        encodeResult: jest.fn().mockResolvedValue({ version: 1, data: 'encrypted' }),
+    }
+    const store = createResultStore({ redis, codec, prefix: 'cfcs', ttlSeconds: 60 })
+
+    const error = await store.put('job-redis-failure', { code: 200 })
+        .catch(caught => caught)
+
+    expect(error).toMatchObject({
+        message: 'REDIS_UNAVAILABLE',
+        code: 'REDIS_UNAVAILABLE',
+        statusCode: 503,
+        retryable: true,
+    })
+    expect(error).not.toBe(redisFailure)
+    expect(error.cause).toBeUndefined()
+    expect(JSON.stringify(error)).not.toContain('secret')
+})
+
+test('preserves codec failures before the Redis result write', async () => {
+    const codecFailure = Object.assign(new Error('Result exceeds configured limit'), {
+        code: 'RESULT_TOO_LARGE',
+        retryable: false,
+    })
+    const redis = { set: jest.fn() }
+    const codec = { encodeResult: jest.fn().mockRejectedValue(codecFailure) }
+    const store = createResultStore({ redis, codec, prefix: 'cfcs', ttlSeconds: 60 })
+
+    await expect(store.put('job-codec-failure', { source: '<html>' }))
+        .rejects.toBe(codecFailure)
+    expect(redis.set).not.toHaveBeenCalled()
+})
+
+test('preserves envelope serialization failures before the Redis result write', async () => {
+    const redis = { set: jest.fn() }
+    const codec = { encodeResult: jest.fn().mockResolvedValue({ data: 1n }) }
+    const store = createResultStore({ redis, codec, prefix: 'cfcs', ttlSeconds: 60 })
+
+    const error = await store.put('job-serialization-failure', { code: 200 })
+        .catch(caught => caught)
+
+    expect(error).toBeInstanceOf(TypeError)
+    expect(error.message).toContain('BigInt')
+    expect(Object.hasOwn(error, 'code')).toBe(false)
+    expect(redis.set).not.toHaveBeenCalled()
+})
+
 test('removes the result key idempotently', async () => {
     const redis = {
         set: jest.fn(),

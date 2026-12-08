@@ -1,10 +1,10 @@
-const { createBoundedJobRunner } = require('../src/module/boundedJobRunner')
+const { createVmJobRunner } = require('../src/module/vmJobRunner')
 
 test('honors the caller deadline while a job waits for admission', async () => {
     jest.useFakeTimers()
     const operation = new Promise(() => {})
     const execute = jest.fn(() => operation)
-    const runner = createBoundedJobRunner({ execute, concurrency: 1, maxWaiting: 1, requestTimeoutMs: 1000 })
+    const runner = createVmJobRunner({ execute, concurrency: 1, maxWaiting: 1, requestTimeoutMs: 1000 })
     const activeController = new AbortController()
     const active = runner.submit({ id: 1 }, { signal: activeController.signal }).catch(() => {})
     const waiting = runner.submit({ id: 2 }, { requestTimeoutMs: 25 })
@@ -30,7 +30,7 @@ function deferred() {
 test('runs VM jobs concurrently up to the configured limit and drains FIFO', async () => {
     const operations = [deferred(), deferred(), deferred()]
     const execute = jest.fn((_data, _lifecycle) => operations[execute.mock.calls.length - 1].promise)
-    const runner = createBoundedJobRunner({
+    const runner = createVmJobRunner({
         execute, concurrency: 2, maxWaiting: 2, requestTimeoutMs: 1000,
     })
 
@@ -53,7 +53,7 @@ test('runs VM jobs concurrently up to the configured limit and drains FIFO', asy
 test('rejects overflow before starting another VM process', async () => {
     const operation = deferred()
     const execute = jest.fn(() => operation.promise)
-    const runner = createBoundedJobRunner({
+    const runner = createVmJobRunner({
         execute, concurrency: 1, maxWaiting: 1, requestTimeoutMs: 1000,
     })
 
@@ -71,7 +71,7 @@ test('rejects overflow before starting another VM process', async () => {
 test('aborts a queued VM job without consuming a worker slot', async () => {
     const firstOperation = deferred()
     const execute = jest.fn(() => firstOperation.promise)
-    const runner = createBoundedJobRunner({
+    const runner = createVmJobRunner({
         execute, concurrency: 1, maxWaiting: 2, requestTimeoutMs: 1000,
     })
     const first = runner.submit({ id: 1 })
@@ -94,7 +94,7 @@ test('aborts a queued VM job without consuming a worker slot', async () => {
 test('bounds queue plus execution time with one request deadline', async () => {
     jest.useFakeTimers()
     const execute = jest.fn(() => new Promise(() => {}))
-    const runner = createBoundedJobRunner({
+    const runner = createVmJobRunner({
         execute, concurrency: 1, maxWaiting: 1, requestTimeoutMs: 25,
     })
     const result = runner.submit({ id: 1 })
@@ -111,7 +111,7 @@ test('bounds queue plus execution time with one request deadline', async () => {
 test('retains an active slot until aborted execution settles', async () => {
     const firstOperation = deferred()
     const execute = jest.fn(data => data.id === 1 ? firstOperation.promise : 'second')
-    const runner = createBoundedJobRunner({
+    const runner = createVmJobRunner({
         execute, concurrency: 1, maxWaiting: 2, requestTimeoutMs: 1000,
     })
     const controller = new AbortController()

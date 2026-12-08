@@ -2,21 +2,17 @@ const dotenv = require('dotenv')
 
 const { createApp } = require('./app')
 const { loadConfig } = require('./config')
-const { buildBrowserLaunchOptions } = require('./module/browserLaunchOptions')
-const { createBrowserManager } = require('./module/browserManager')
-const { connect } = require('./module/connectBrowser')
 const { createHealthState } = require('./module/healthState')
 const { createLogger } = require('./module/logger')
 const {
     createRequestTracker,
     installLifecycle,
 } = require('./module/lifecycle')
-const { createMetrics: createDefaultMetrics } = require('./module/metrics')
-const { createLocalRuntime } = require('./queue/inProcessRuntime')
+const { createRequestMetrics } = require('./module/requestMetrics')
 const { createQueueRuntime } = require('./queue/runtime')
 
 const REQUEST_TIMEOUT_MS = 185000
-const SHUTDOWN_GRACE_MS = 195000
+const SHUTDOWN_GRACE_MS = 270000
 
 function listenApp(app, port) {
     return new Promise((resolve, reject) => {
@@ -58,7 +54,7 @@ async function main(options = {}) {
     const createHealth = options.createHealthState || createHealthState
     const createTracker = options.createRequestTracker || createRequestTracker
     const createStructuredLogger = options.createLogger || createLogger
-    const createMetrics = options.createRequestMetrics || createDefaultMetrics
+    const createMetrics = options.createRequestMetrics || createRequestMetrics
     const listen = options.listen || listenApp
     const installShutdown = options.installLifecycle || installLifecycle
     let logger = options.logger || null
@@ -125,30 +121,12 @@ async function main(options = {}) {
             })
         }
         if (requestTracker === null) requestTracker = createTracker()
-        const browserRetryDelayMs = config.browser?.retryDelayMs
-        // Default to the Redis/BullMQ runtime. Only fall back to in-process
-        // execution when the application config explicitly disables the queue
-        // (i.e. REDIS_HOST was not set), so existing single-node deployments
-        // keep working without Redis.
-        if (options.createQueueRuntime || config.queue?.enabled !== false) {
-            runtime = createRuntime({
-                config,
-                browserRetryDelayMs,
-                logger,
-                metrics,
-            })
-        } else {
-            const browserManager = createBrowserManager({
-                connect: options.connect || connect,
-                launchOptions: options.launchOptions || buildBrowserLaunchOptions(environment),
-                retryDelayMs: browserRetryDelayMs,
-                startTimeoutMs: config.browserStartTimeoutMs,
-                maxStartAttempts: config.browserMaxStartAttempts,
-                logger,
-                metrics,
-            })
-            runtime = createLocalRuntime({ config, browserManager, logger, metrics })
-        }
+        runtime = createRuntime({
+            config,
+            browserRetryDelayMs: config.browser?.retryDelayMs,
+            logger,
+            metrics,
+        })
         lifecycle = typeof installShutdown === 'function'
             ? await Promise.resolve(installShutdown({
                 process: processObject,

@@ -1,15 +1,27 @@
 const crypto = require('node:crypto')
-const { limitRequestTimeout } = require('../module/requestTimeout')
 
 const JOB_NAME = 'browser-job'
 const WAITING_LIKE_STATES = new Set(['waiting', 'prioritized', 'delayed'])
+const WAIT_FAILURE_CODES = Object.freeze({
+    BROWSER_TIMEOUT: 'BROWSER_TIMEOUT',
+    SOURCE_CHALLENGE_TIMEOUT: 'SOURCE_CHALLENGE_TIMEOUT',
+    SOURCE_NAVIGATION_FAILED: 'SOURCE_NAVIGATION_FAILED',
+    'Browser is not ready': 'BROWSER_NOT_READY',
+    REDIS_UNAVAILABLE: 'REDIS_UNAVAILABLE',
+    'Request deadline exceeded': 'REQUEST_TIMEOUT',
+    'Insufficient time remaining for a retry': 'RETRY_BUDGET_EXHAUSTED',
+})
 const PUBLIC_ERRORS = Object.freeze({
+    BROWSER_NOT_READY: ['The browser is temporarily unavailable', 503, true],
     BROWSER_TIMEOUT: ['The browser operation timed out', 504, true],
+    SOURCE_CHALLENGE_TIMEOUT: ['The target challenge did not clear before the deadline', 504, false],
+    SOURCE_NAVIGATION_FAILED: ['The target page navigation failed', 504, false],
     QUEUE_FULL: ['The request queue is full', 429, true],
     QUEUE_TIMEOUT: ['The request waited too long to start', 429, true],
     REDIS_UNAVAILABLE: ['The distributed queue is temporarily unavailable', 503, true],
     REQUEST_TIMEOUT: ['The request deadline was exceeded', 504, true],
     REQUEST_ABORTED: ['The request was aborted by the client', 499, false],
+    RETRY_BUDGET_EXHAUSTED: ['Insufficient time remaining for a retry', 504, false],
     RESULT_UNAVAILABLE: ['The completed result is no longer available', 503, true],
 })
 
@@ -30,8 +42,8 @@ function internalFailure() {
 }
 
 function waitFailure(error) {
-    if (error instanceof Error && error.message === 'BROWSER_TIMEOUT') {
-        return publicError('BROWSER_TIMEOUT')
+    if (error instanceof Error && Object.hasOwn(WAIT_FAILURE_CODES, error.message)) {
+        return publicError(WAIT_FAILURE_CODES[error.message])
     }
     return internalFailure()
 }
@@ -87,6 +99,10 @@ function createJobProducer({
 
     async function submit(data, { signal, requestId = uuid(), requestTimeoutMs } = {}) {
         if (signal?.aborted) throw publicError('REQUEST_ABORTED')
+        if (requestTimeoutMs !== undefined
+            && (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs <= 0)) {
+            throw new TypeError('requestTimeoutMs must be a positive safe integer')
+        }
 
         let accepting
         try {
@@ -96,21 +112,11 @@ function createJobProducer({
         }
         if (!accepting) throw publicError('REDIS_UNAVAILABLE')
 
-        if (requestTimeoutMs !== undefined
-            && (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs <= 0)) {
-            throw new TypeError('requestTimeoutMs must be a positive safe integer')
-        }
-
         const createdAt = clock.now()
-        // Source jobs get the tighter of the two deadlines; the persisted value
-        // bounds admission, every retry, and the worker.
         const configuredDeadlineMs = data?.mode === 'source'
-            ? Math.min(limitRequestTimeout(requestDeadlineMs, undefined), sourceRequestDeadlineMs)
-            : limitRequestTimeout(requestDeadlineMs, undefined)
-        const deadlineAt = createdAt + Math.min(
-            configuredDeadlineMs,
-            requestTimeoutMs ?? configuredDeadlineMs,
-        )
+            ? Math.min(requestDeadlineMs, sourceRequestDeadlineMs) : requestDeadlineMs
+        // Persist one shortened deadline for admission, every retry, and Workers.
+        const deadlineAt = createdAt + Math.min(configuredDeadlineMs, requestTimeoutMs ?? configuredDeadlineMs)
         let abortHandler = null
         let deadlineTimer = null
         let queueTimer = null
@@ -226,8 +232,7 @@ function createJobProducer({
 
         function scheduleQueueWaitInspection() {
             const queueWaitAt = createdAt + (data?.mode === 'source'
-                ? Math.min(queueWaitTimeoutMs, sourceQueueWaitTimeoutMs)
-                : queueWaitTimeoutMs)
+                ? Math.min(queueWaitTimeoutMs, sourceQueueWaitTimeoutMs) : queueWaitTimeoutMs)
             queueTimer = setTimeout(() => {
                 queueTimer = null
                 const inspection = inspectQueueWait(job)
@@ -284,8 +289,8 @@ function createJobProducer({
                 },
                 {
                     jobId: requestId,
-                    // Source callers retry themselves; do not spend their
-                    // remaining budget on another full browser attempt.
+                    // source callers already retry. Do not spend their remaining
+                    // HTTP budget starting another full browser attempt here.
                     attempts: data?.mode === 'source' ? 1 : attempts,
                     backoff: { type: 'exponential', delay: backoffMs },
                     removeOnComplete: { age: 300, count: 1000 },
@@ -314,6 +319,8 @@ function createJobProducer({
 
             safeLog('info', () => ({
                 event: 'job_enqueued',
+                deadlineAt,
+                remainingBudgetMs: Math.max(0, deadlineAt - clock.now()),
                 requestId,
                 jobId: job.id ?? requestId,
                 mode: data?.mode,
@@ -349,7 +356,11 @@ function createJobProducer({
                     claimTerminal(publicError('REQUEST_TIMEOUT'))
                     throw terminal.error
                 }
-                throw waitFailure(waitWinner.error)
+                const failure = waitFailure(waitWinner.error)
+                if (data?.mode === 'source' && failure.code === 'BROWSER_TIMEOUT') {
+                    failure.retryable = false
+                }
+                throw failure
             }
 
             const result = await bounded(

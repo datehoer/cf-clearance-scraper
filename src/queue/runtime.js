@@ -4,21 +4,21 @@ const {
     QueueEvents: BullQueueEvents,
     Worker: BullWorker,
 } = require('bullmq')
-const { connect: defaultConnect } = require('../module/connectBrowser')
+const { connectBrowser: defaultConnect } = require('../module/browserConnection')
 
 const getSource = require('../endpoints/getSource')
-const awsWafVmSession = require('../endpoints/awsWafVmSession')
-const cfsolveSource = require('../endpoints/cfsolveSource')
 const solveTurnstileMin = require('../endpoints/solveTurnstile.min')
 const solveTurnstileMax = require('../endpoints/solveTurnstile.max')
 const wafSession = require('../endpoints/wafSession')
+const awsWafVmSession = require('../endpoints/awsWafVmSession')
+const cfsolveSource = require('../endpoints/cfsolveSource')
+const { createCfsolveProducer } = require('../module/cfsolveProducer')
 const { buildBrowserLaunchOptions } = require('../module/browserLaunchOptions')
 const { createBrowserManager } = require('../module/browserManager')
-const { createBoundedJobRunner } = require('../module/boundedJobRunner')
-const { createFairWorker } = require('./fairWorker')
-const { createCfsolveProducer } = require('../module/cfsolveProducer')
 const { createJobExecutor } = require('../module/jobExecutor')
+const { createVmJobRunner } = require('../module/vmJobRunner')
 const { createJobProducer } = require('./jobProducer')
+const { createFairWorker } = require('./fairWorker')
 const { createJobProcessor } = require('./jobWorker')
 const { createPayloadCodec } = require('./payloadCodec')
 const { createRedisHealth } = require('./redisHealth')
@@ -43,11 +43,11 @@ const SAFE_HEALTH_FIELDS = Object.freeze([
 
 const defaultEndpoints = Object.freeze({
     getSource,
-    awsWafVmSession,
-    cfsolveSource,
     solveTurnstileMin,
     solveTurnstileMax,
     wafSession,
+    awsWafVmSession,
+    cfsolveSource,
 })
 
 function escapeRegExp(value) {
@@ -142,6 +142,7 @@ function assembleRuntimeComponents({
     cancelPollMs,
     logger,
     metrics,
+    onUnrecoverableRecycle,
     factories,
 }) {
     const producerRedis = new Redis({
@@ -180,14 +181,20 @@ function assembleRuntimeComponents({
         connect,
         launchOptions,
         retryDelayMs: browserRetryDelayMs,
+        recycleMaxJobs: config.browser?.recycleMaxJobs,
+        recycleHeapUsedBytes: config.browser?.recycleHeapUsedBytes,
+        recycleDrainTimeoutMs: config.timeouts.browserCleanupMs,
+        onUnrecoverableRecycle,
         logger,
         metrics,
     })
     const executor = factories.createJobExecutor({
         browserManager,
         browserTimeoutMs: config.timeouts.browserMs,
-        endpoints,
+        browserCleanupTimeoutMs: config.timeouts.browserCleanupMs,
         metrics,
+        logger,
+        endpoints,
     })
     const processor = factories.createJobProcessor({
         codec,
@@ -197,46 +204,34 @@ function assembleRuntimeComponents({
         prefix: config.queue.prefix,
         clock,
         cancelPollMs,
+        browserTimeoutMs: config.timeouts.browserMs,
+        browserCleanupTimeoutMs: config.timeouts.browserCleanupMs,
+        backoffMs: config.queue.backoffMs,
         logger,
         metrics,
     })
 
-    // Two queues with one fair dispatcher: source (job-board) work keeps
-    // reserved slots so a token backlog cannot starve it. The unsuffixed name
-    // stays the token queue so in-flight jobs from older pods still drain.
+    // Keep the original queue for token jobs and draining jobs from older Pods.
     const names = { token: config.queue.name, source: `${config.queue.name}-source` }
-    const groups = Object.keys(names)
     const queues = {}
     const queueEvents = {}
-    for (const group of groups) {
-        queues[group] = new Queue(names[group], {
-            connection: producerRedis,
-            prefix: config.queue.prefix,
-        })
+    for (const [group, name] of Object.entries(names)) {
+        queues[group] = new Queue(name, { connection: producerRedis, prefix: config.queue.prefix })
         configureProducerQueueMaxListeners(queues[group], config.queue.maxWaiting)
-        queueEvents[group] = new QueueEvents(names[group], {
-            connection: workerRedis,
-            prefix: config.queue.prefix,
-            autorun: false,
+        queueEvents[group] = new QueueEvents(name, {
+            connection: workerRedis, prefix: config.queue.prefix, autorun: false,
             blockingTimeout: 1000,
         })
     }
     const worker = factories.createFairWorker({
-        Worker,
-        names,
-        connection: workerRedis,
-        prefix: config.queue.prefix,
-        processor,
-        queueEvents,
-        concurrency: config.queue.workerConcurrency,
-        sourceReservedSlots: config.queue.sourceReservedSlots,
+        Worker, names, connection: workerRedis, prefix: config.queue.prefix, processor, queueEvents,
+        concurrency: config.queue.workerConcurrency, sourceReservedSlots: config.queue.sourceReservedSlots,
     })
-    // Admission is shared across both queues, so waiting counts are summed.
     const getWaitingCount = async () => {
-        const counts = await Promise.all(groups.map(group => queues[group].getWaitingCount()))
+        const counts = await Promise.all(Object.values(queues).map(queue => queue.getWaitingCount()))
         return counts.reduce((total, count) => total + count, 0)
     }
-    const queueProducers = Object.fromEntries(groups.map(group => [group, factories.createJobProducer({
+    const queueProducers = Object.fromEntries(Object.keys(names).map(group => [group, factories.createJobProducer({
         queue: queues[group],
         queueEvents: queueEvents[group],
         getWaitingCount,
@@ -247,78 +242,33 @@ function assembleRuntimeComponents({
         prefix: config.queue.prefix,
         maxWaiting: config.queue.maxWaiting,
         queueWaitTimeoutMs: config.timeouts.queueWaitMs,
+        requestDeadlineMs: config.timeouts.requestMs,
         sourceRequestDeadlineMs: config.timeouts.sourceRequestMs,
         sourceQueueWaitTimeoutMs: config.timeouts.sourceQueueWaitMs,
-        requestDeadlineMs: config.timeouts.requestMs,
         attempts: config.queue.attempts,
         backoffMs: config.queue.backoffMs,
         clock,
         logger,
     })]))
-    const browserProducer = {
-        submit(data, options) {
-            const group = data?.mode === 'source' ? 'source' : 'token'
-            return queueProducers[group].submit(data, options)
-        },
-    }
-    // Lifecycle and metrics expect single components; aggregate the two queues.
-    const queueFacade = {
-        waitUntilReady: () => Promise.all(groups.map(group => queues[group].waitUntilReady())),
-        getWaitingCount,
-        getDelayedCount: () => Promise.all(groups.map(group => queues[group].getDelayedCount()))
-            .then(counts => counts.reduce((total, count) => total + count, 0)),
-        getWaiting: async (start = 0, end = 0) => {
-            const lists = await Promise.all(groups.map(group => queues[group].getWaiting(0, 0)))
-            const oldest = lists.filter(list => list.length > 0)
-                .map(list => list[0])
-                .sort((left, right) => Number(left.timestamp) - Number(right.timestamp))
-            return oldest.slice(start, end < 0 ? undefined : end + 1)
-        },
-        on: (...args) => groups.forEach(group => queues[group].on(...args)),
-        close: () => Promise.all(groups.map(group => queues[group].close())),
-    }
-    const queueEventsFacade = {
-        on: (...args) => groups.forEach(group => queueEvents[group].on(...args)),
-        run: () => Promise.all(groups.map(group => queueEvents[group].run())),
-        waitUntilReady: () => Promise.all(groups.map(group => queueEvents[group].waitUntilReady())),
-        close: () => Promise.all(groups.map(group => queueEvents[group].close())),
-    }
-
-    // The native cfsolve engine runs in this process, outside BullMQ, and keeps
-    // its own bounded slots. It only owns the source deadline; the browser
-    // producer above owns browser capacity.
-    const sourceDeadlineMs = Math.min(
-        config.timeouts.requestMs,
-        config.timeouts.sourceRequestMs || config.timeouts.requestMs,
-    )
-    const cfsolveRunner = factories.createBoundedJobRunner({
-        execute: (data, { signal, requestId, timeoutMs }) => executor.execute(data, {
-            signal,
-            requestId,
-            requestTimeoutMs: timeoutMs,
-        }),
-        concurrency: config.queue?.cfsolveWorkerConcurrency ?? 1,
-        maxWaiting: config.queue?.maxWaiting,
-        requestTimeoutMs: sourceDeadlineMs,
-    })
-    // AWS WAF VM jobs are short-lived child processes: bounded like cfsolve but
-    // with their own slots, so a busy token queue cannot starve them.
-    const vmRunner = factories.createBoundedJobRunner({
-        execute: (data, { signal, requestId, timeoutMs }) => executor.execute(data, {
-            signal,
-            requestId,
-            requestTimeoutMs: timeoutMs,
-        }),
-        concurrency: config.queue.vmWorkerConcurrency ?? 2,
+    const vmJobRunner = factories.createVmJobRunner({
+        execute: (data, lifecycle) => executor.execute(data, lifecycle),
+        concurrency: config.queue.vmWorkerConcurrency,
         maxWaiting: config.queue.maxWaiting,
-        requestTimeoutMs: config.timeouts.browserMs,
+        requestTimeoutMs: config.timeouts.requestMs,
     })
-    const cfsolveProducer = factories.createCfsolveProducer({
-        nativeProducer: cfsolveRunner,
-        browserProducer,
-        requestDeadlineMs: sourceDeadlineMs,
-        clock,
-        logger,
+    const cfsolveJobRunner = factories.createVmJobRunner({
+        execute: (data, lifecycle) => executor.execute(data, lifecycle),
+        concurrency: config.queue.cfsolveWorkerConcurrency,
+        maxWaiting: config.queue.maxWaiting,
+        requestTimeoutMs: Math.min(config.timeouts.requestMs,
+            config.timeouts.sourceRequestMs || config.timeouts.requestMs),
+    })
+    const cfsolveProducer = createCfsolveProducer({
+        nativeProducer: cfsolveJobRunner,
+        browserProducer: queueProducers.source,
+        requestDeadlineMs: Math.min(config.timeouts.requestMs,
+            config.timeouts.sourceRequestMs || config.timeouts.requestMs),
+        clock, logger,
     })
     const producer = {
         submit(data, options) {
@@ -326,18 +276,17 @@ function assembleRuntimeComponents({
                 return cfsolveProducer.submit(data, options)
             }
             if (data?.mode === 'waf-session' && data?.engine === 'vm') {
-                return vmRunner.submit(data, options)
+                return vmJobRunner.submit(data, options)
             }
-            return browserProducer.submit(data, options)
+            return queueProducers[data?.mode === 'source' ? 'source' : 'token'].submit(data, options)
         },
     }
 
     return {
         producerRedis,
         workerRedis,
-        queue: queueFacade,
-        queueEvents: queueEventsFacade,
         queues,
+        queueEvents,
         worker,
         producer,
         redisHealth,
@@ -345,30 +294,31 @@ function assembleRuntimeComponents({
     }
 }
 
-function bindMetricsCollector({ metrics, queue, redisHealth, browserManager, clock }) {
+function bindMetricsCollector({ metrics, queues, worker, redisHealth, browserManager, clock }) {
     if (typeof metrics?.bindCollector !== 'function') return
 
     try {
         metrics.bindCollector(async () => {
-            const [waitingJobs, delayedJobs, oldestJobs] = await Promise.all([
-                queue.getWaitingCount(),
-                queue.getDelayedCount(),
-                queue.getWaiting(0, 0),
-            ])
-            const oldestTimestamp = Number(oldestJobs?.[0]?.timestamp)
-            const oldestWaitSeconds = Number.isFinite(oldestTimestamp)
-                ? Math.max(0, clock.now() - oldestTimestamp) / 1000
-                : 0
+            const classes = Object.fromEntries(await Promise.all(Object.entries(queues).map(async ([group, queue]) => {
+                const [waitingJobs, delayedJobs, oldestJobs] = await Promise.all([
+                    queue.getWaitingCount(), queue.getDelayedCount(), queue.getWaiting(0, 0),
+                ])
+                const oldestTimestamp = Number(oldestJobs?.[0]?.timestamp)
+                return [group, { waitingJobs, delayedJobs, oldestWaitSeconds: Number.isFinite(oldestTimestamp)
+                    ? Math.max(0, clock.now() - oldestTimestamp) / 1000 : 0 }]
+            })))
+            const browser = typeof browserManager.snapshot === 'function'
+                ? await browserManager.snapshot()
+                : { browserReady: safeBoolean(() => browserManager.isReady()) }
             const redis = safeRedisSnapshot(redisHealth)
-
             return {
-                waitingJobs,
-                delayedJobs,
-                oldestWaitSeconds,
-                browserReady: safeBoolean(() => browserManager.isReady()),
-                redisMemoryRatio: Number.isFinite(redis.utilizationPercent)
-                    ? redis.utilizationPercent / 100
-                    : 0,
+                waitingJobs: classes.token.waitingJobs + classes.source.waitingJobs,
+                delayedJobs: classes.token.delayedJobs + classes.source.delayedJobs,
+                oldestWaitSeconds: Math.max(classes.token.oldestWaitSeconds, classes.source.oldestWaitSeconds),
+                queueClasses: classes,
+                activeClasses: worker.snapshot(),
+                ...browser,
+                redisMemoryRatio: Number.isFinite(redis.utilizationPercent) ? redis.utilizationPercent / 100 : 0,
             }
         })
     } catch (_error) {
@@ -382,7 +332,7 @@ function createRuntimeLifecycle({
     metrics,
     producerRedis,
     workerRedis,
-    queue,
+    queues,
     queueEvents,
     worker,
     redisHealth,
@@ -401,7 +351,19 @@ function createRuntimeLifecycle({
     let startPromise = null
     let pausePromise = null
     let workerPausePromise = null
+    let transientBrowserPause = null
     let closePromise = null
+    let latestBrowserReady = safeBoolean(() => browserManager.isReady())
+    let browserTransitionGeneration = 0
+    let workerRunStarted = false
+    let nextWorkerRunId = 0
+    let activeWorkerRunId = null
+    let expectedWorkerRunStopId = null
+    let removeBrowserReadyListener = null
+    let removeBrowserRecycleListener = null
+    let recycleRequestPromise = null
+    let memoryRecyclePromise = null
+    let requestedRecycleReason = null
     let signalShutdown
     const shutdown = new Promise(resolve => {
         signalShutdown = resolve
@@ -443,13 +405,22 @@ function createRuntimeLifecycle({
                 // Logging cannot affect BullMQ event delivery.
             }
         })
+        const recordJobSettled = () => {
+            try {
+                browserManager.recordJobSettled?.()
+            } catch (_error) {
+                // Recycle accounting cannot affect BullMQ event delivery.
+            }
+        }
+        worker.on('completed', recordJobSettled)
+        worker.on('failed', recordJobSettled)
     }
 
     for (const [component, emitter] of [
         ['producerRedis', producerRedis],
         ['workerRedis', workerRedis],
-        ['queue', queue],
-        ['queueEvents', queueEvents],
+        ...Object.entries(queues).map(([group, queue]) => [`queue.${group}`, queue]),
+        ...Object.entries(queueEvents).map(([group, events]) => [`queueEvents.${group}`, events]),
         ['worker', worker],
     ]) {
         attachErrorListener(component, emitter)
@@ -461,14 +432,39 @@ function createRuntimeLifecycle({
         logError(component, error)
     }
 
-    function observeRun(component, runPromise) {
+    function settleWorkerRun(runId) {
+        if (activeWorkerRunId === runId) activeWorkerRunId = null
+    }
+
+    function observeRun(component, runPromise, workerRunId = null) {
         void Promise.resolve(runPromise).then(
             () => {
+                if (component === 'worker') {
+                    settleWorkerRun(workerRunId)
+                    if (expectedWorkerRunStopId === workerRunId) {
+                        expectedWorkerRunStopId = null
+                        return
+                    }
+                }
                 if (state.closing || state.closed) return
                 markRunFailed(component, new Error(`${component} run loop stopped unexpectedly`))
             },
-            error => markRunFailed(component, error),
+            error => {
+                if (component === 'worker') {
+                    settleWorkerRun(workerRunId)
+                    if (expectedWorkerRunStopId === workerRunId) {
+                        expectedWorkerRunStopId = null
+                    }
+                }
+                markRunFailed(component, error)
+            },
         )
+    }
+
+    function observeWorkerRun(runPromise) {
+        nextWorkerRunId += 1
+        activeWorkerRunId = nextWorkerRunId
+        observeRun('worker', runPromise, activeWorkerRunId)
     }
 
     function startRun(component, runner) {
@@ -478,7 +474,191 @@ function createRuntimeLifecycle({
         } catch (error) {
             runPromise = Promise.reject(error)
         }
-        observeRun(component, runPromise)
+        if (component === 'worker') {
+            observeWorkerRun(runPromise)
+        } else {
+            observeRun(component, runPromise)
+        }
+    }
+
+    function resumeWorkerAndObserveRun() {
+        const originalRun = worker.run
+        const ownRunDescriptor = Object.getOwnPropertyDescriptor(worker, 'run')
+        let runStarted = false
+
+        // BullMQ 5.79.3 synchronously calls this.run() from resume() and drops
+        // the returned promise. Intercept only that call so its loop is observed.
+        Object.defineProperty(worker, 'run', {
+            configurable: true,
+            enumerable: ownRunDescriptor?.enumerable ?? false,
+            writable: true,
+            value(...args) {
+                const runPromise = Reflect.apply(originalRun, this, args)
+                observeWorkerRun(runPromise)
+                runStarted = true
+                return runPromise
+            },
+        })
+
+        try {
+            worker.resume()
+            return runStarted
+        } finally {
+            if (ownRunDescriptor === undefined) {
+                delete worker.run
+            } else {
+                Object.defineProperty(worker, 'run', ownRunDescriptor)
+            }
+        }
+    }
+
+    function observeTransientBrowserPause(pauseState, pauseResult) {
+        return Promise.resolve(pauseResult).then(
+            () => true,
+            error => {
+                if (!pauseState.failed) {
+                    pauseState.failed = true
+                    state.backgroundHealthy = false
+                    state.workerReady = false
+                    logError('worker', error)
+                }
+                return false
+            },
+        )
+    }
+
+    function startTransientBrowserPause() {
+        if (transientBrowserPause !== null) return transientBrowserPause.promise
+
+        const pauseState = {
+            failed: false,
+            promise: null,
+            workerRunId: workerRunStarted ? activeWorkerRunId : null,
+        }
+        transientBrowserPause = pauseState
+        if (workerRunStarted) expectedWorkerRunStopId = pauseState.workerRunId
+
+        let pauseResult
+        try {
+            pauseResult = worker.pause(false)
+        } catch (error) {
+            pauseResult = Promise.reject(error)
+        }
+        pauseState.promise = observeTransientBrowserPause(pauseState, pauseResult)
+        return pauseState.promise
+    }
+
+    function canResumeBrowserPause(generation, pauseState) {
+        return generation === browserTransitionGeneration
+            && transientBrowserPause === pauseState
+            && latestBrowserReady
+            && safeBoolean(() => browserManager.isReady())
+            && state.backgroundHealthy
+            && !state.paused
+            && !state.closing
+            && !state.closed
+            && workerRunStarted
+    }
+
+    function resumeAfterBrowserPause(generation) {
+        const pauseState = transientBrowserPause
+        if (pauseState === null || !workerRunStarted) return
+
+        void pauseState.promise.then(succeeded => {
+            if (!succeeded || !canResumeBrowserPause(generation, pauseState)) return
+
+            let runStarted
+            try {
+                runStarted = resumeWorkerAndObserveRun()
+            } catch (error) {
+                state.backgroundHealthy = false
+                state.workerReady = false
+                logError('worker', error)
+                return
+            }
+
+            const continuedPausedRun = !runStarted
+                && pauseState.workerRunId !== null
+                && activeWorkerRunId === pauseState.workerRunId
+            if (continuedPausedRun
+                && expectedWorkerRunStopId === pauseState.workerRunId) {
+                expectedWorkerRunStopId = null
+            }
+
+            transientBrowserPause = null
+            state.workerReady = runStarted || continuedPausedRun
+        })
+    }
+
+    function handleBrowserReadyChange(ready) {
+        latestBrowserReady = Boolean(ready)
+        browserTransitionGeneration += 1
+        const generation = browserTransitionGeneration
+
+        if (!latestBrowserReady) {
+            state.workerReady = false
+            if (!state.paused && !state.closing && !state.closed) {
+                startTransientBrowserPause()
+            }
+            return
+        }
+
+        resumeAfterBrowserPause(generation)
+    }
+
+    function invalidateBrowserReconnects() {
+        browserTransitionGeneration += 1
+        state.workerReady = false
+    }
+
+    function settleTransientBrowserPause() {
+        return transientBrowserPause === null
+            ? Promise.resolve()
+            : transientBrowserPause.promise
+    }
+
+    function handleBrowserRecycleRequest(reason) {
+        if (state.closing || state.closed) return
+
+        if (reason === 'container_memory') {
+            // Stop fetching first, then close the browser to free Firefox memory
+            // even while active jobs are still running. Those jobs can retry.
+            startTransientBrowserPause()
+            requestedRecycleReason = null
+            memoryRecyclePromise = Promise.resolve().then(() => {
+                if (state.closing || state.closed) return
+                return browserManager.recycle(reason)
+            })
+            void memoryRecyclePromise.catch(() => {})
+        } else if (reason !== 'container_memory') {
+            requestedRecycleReason = reason
+        }
+        if (recycleRequestPromise !== null) return
+
+        recycleRequestPromise = (async () => {
+            while (memoryRecyclePromise !== null || requestedRecycleReason !== null) {
+                const nextReason = requestedRecycleReason
+                requestedRecycleReason = null
+                const pauseSucceeded = await startTransientBrowserPause()
+                if (!pauseSucceeded || state.closing || state.closed) return
+                const immediateRecycle = memoryRecyclePromise
+                memoryRecyclePromise = null
+                await (immediateRecycle || browserManager.recycle(nextReason))
+            }
+        })().catch(error => {
+            logError('browserRecycle', error)
+        }).finally(() => {
+            recycleRequestPromise = null
+            if (!state.closing && !state.closed && state.backgroundHealthy
+                && (memoryRecyclePromise !== null || requestedRecycleReason !== null)) {
+                handleBrowserRecycleRequest(requestedRecycleReason || 'container_memory')
+            }
+        })
+    }
+
+    removeBrowserReadyListener = browserManager.onReadyChange(handleBrowserReadyChange)
+    if (typeof browserManager.onRecycleRequest === 'function') {
+        removeBrowserRecycleListener = browserManager.onRecycleRequest(handleBrowserRecycleRequest)
     }
 
     function canContinueStart() {
@@ -511,12 +691,17 @@ function createRuntimeLifecycle({
 
         startPromise = (async () => {
             try {
-                if (await runStartupStep(() => browserManager.start()) || !canContinueStart()) return
-                if (!browserManager.isReady()) {
-                    throw new Error('Browser is not ready')
+                let browserStart
+                try {
+                    browserStart = browserManager.start()
+                } catch (error) {
+                    browserStart = Promise.reject(error)
                 }
+                Promise.resolve(browserStart).catch(error => {
+                    if (!state.closing && !state.closed) logError('browser', error)
+                })
 
-                if (await runStartupStep(() => queue.waitUntilReady()) || !canContinueStart()) return
+                if (await runStartupStep(() => Promise.all(Object.values(queues).map(queue => queue.waitUntilReady()))) || !canContinueStart()) return
                 state.queueReady = true
 
                 if (await runStartupStep(() => redisHealth.start()) || !canContinueStart()) return
@@ -524,13 +709,24 @@ function createRuntimeLifecycle({
                     throw new Error('Redis is not connected')
                 }
 
-                startRun('queueEvents', queueEvents)
-                if (await runStartupStep(() => queueEvents.waitUntilReady()) || !canContinueStart()) return
+                for (const events of Object.values(queueEvents)) startRun('queueEvents', events)
+                if (await runStartupStep(() => Promise.all(Object.values(queueEvents).map(events => events.waitUntilReady()))) || !canContinueStart()) return
                 state.queueEventsReady = true
 
+                workerRunStarted = true
                 startRun('worker', worker)
+                if (!latestBrowserReady) startTransientBrowserPause()
+                if (transientBrowserPause !== null) {
+                    transientBrowserPause.workerRunId = activeWorkerRunId
+                    expectedWorkerRunStopId = transientBrowserPause.workerRunId
+                    if (latestBrowserReady) {
+                        resumeAfterBrowserPause(browserTransitionGeneration)
+                    }
+                }
                 if (await runStartupStep(() => worker.waitUntilReady()) || !canContinueStart()) return
-                state.workerReady = true
+                state.workerReady = latestBrowserReady
+                    && transientBrowserPause === null
+                    && state.backgroundHealthy
                 state.started = true
             } catch (error) {
                 // A real startup failure is terminal. Cleanup remains best effort so
@@ -551,8 +747,6 @@ function createRuntimeLifecycle({
             && state.backgroundHealthy
             && state.queueReady
             && state.queueEventsReady
-            && state.workerReady
-            && safeBoolean(() => browserManager.isReady())
             && safeBoolean(() => redisHealth.isConnected())
     }
 
@@ -566,9 +760,10 @@ function createRuntimeLifecycle({
 
     function pause() {
         state.paused = true
+        invalidateBrowserReconnects()
         if (pausePromise !== null) return pausePromise
 
-        pausePromise = pauseWorker()
+        pausePromise = settleTransientBrowserPause().then(() => pauseWorker())
         return pausePromise
     }
 
@@ -579,7 +774,15 @@ function createRuntimeLifecycle({
         state.paused = true
         state.queueReady = false
         state.queueEventsReady = false
-        state.workerReady = false
+        invalidateBrowserReconnects()
+        if (removeBrowserReadyListener !== null) {
+            removeBrowserReadyListener()
+            removeBrowserReadyListener = null
+        }
+        if (removeBrowserRecycleListener !== null) {
+            removeBrowserRecycleListener()
+            removeBrowserRecycleListener = null
+        }
         signalShutdown()
 
         closePromise = (async () => {
@@ -594,11 +797,12 @@ function createRuntimeLifecycle({
             }
 
             const cleanupSteps = [
+                () => settleTransientBrowserPause(),
                 () => pauseWorker(),
                 () => worker.close(),
                 () => browserManager.close(),
-                () => queueEvents.close(),
-                () => queue.close(),
+                ...Object.values(queueEvents).map(events => () => events.close()),
+                ...Object.values(queues).map(queue => () => queue.close()),
                 () => redisHealth.stop(),
                 () => producerRedis.quit(),
                 () => workerRedis.quit(),
@@ -647,11 +851,12 @@ function createQueueRuntime({
     QueueEvents = BullQueueEvents,
     Worker = BullWorker,
     connect = defaultConnect,
-    launchOptions = buildBrowserLaunchOptions(process.env),
+    launchOptions = buildBrowserLaunchOptions(),
     browserRetryDelayMs = DEFAULT_BROWSER_RETRY_DELAY_MS,
     endpoints = defaultEndpoints,
     logger = NOOP_LOGGER,
     metrics = NOOP_METRICS,
+    onUnrecoverableRecycle = () => process.kill(process.pid, 'SIGTERM'),
     clock = { now: Date.now },
     cancelPollMs = DEFAULT_CANCEL_POLL_MS,
     createPayloadCodec: createPayloadCodecFactory = createPayloadCodec,
@@ -661,9 +866,8 @@ function createQueueRuntime({
     createJobExecutor: createJobExecutorFactory = createJobExecutor,
     createJobProcessor: createJobProcessorFactory = createJobProcessor,
     createJobProducer: createJobProducerFactory = createJobProducer,
-    createBoundedJobRunner: createBoundedJobRunnerFactory = createBoundedJobRunner,
-    createCfsolveProducer: createCfsolveProducerFactory = createCfsolveProducer,
     createFairWorker: createFairWorkerFactory = createFairWorker,
+    createVmJobRunner: createVmJobRunnerFactory = createVmJobRunner,
 } = {}) {
     const components = assembleRuntimeComponents({
         config,
@@ -679,6 +883,7 @@ function createQueueRuntime({
         cancelPollMs,
         logger,
         metrics,
+        onUnrecoverableRecycle,
         factories: {
             createPayloadCodec: createPayloadCodecFactory,
             createResultStore: createResultStoreFactory,
@@ -687,9 +892,8 @@ function createQueueRuntime({
             createJobExecutor: createJobExecutorFactory,
             createJobProcessor: createJobProcessorFactory,
             createJobProducer: createJobProducerFactory,
-            createBoundedJobRunner: createBoundedJobRunnerFactory,
-            createCfsolveProducer: createCfsolveProducerFactory,
             createFairWorker: createFairWorkerFactory,
+            createVmJobRunner: createVmJobRunnerFactory,
         },
     })
     bindMetricsCollector({ metrics, clock, ...components })

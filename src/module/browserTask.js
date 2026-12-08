@@ -5,66 +5,76 @@ function serviceError(code, statusCode, retryable) {
     return Object.assign(new Error(code), { code, statusCode, retryable })
 }
 
-async function safeCloseContext(context) {
+async function closeContext(context) {
     if (!context || closedContexts.has(context)) return
     closedContexts.add(context)
     try {
         await context.close()
     } catch (error) {
-        const message = String(error?.message || '')
-        if (!message.includes('Target.disposeBrowserContext') && !message.includes('Target closed')) {
-            throw error
-        }
+        if (!String(error?.message).includes('Target.disposeBrowserContext')) throw error
     }
 }
 
-async function safeClosePage(page) {
+async function closePage(page) {
     if (!page || closedPages.has(page)) return
     closedPages.add(page)
+
     try {
         await page.close()
     } catch (error) {
-        const message = String(error?.message || '')
-        if (!message.includes('Target closed') && !message.includes('Session closed')) throw error
+        const message = String(error?.message)
+        if (
+            message.includes('Target.closeTarget')
+            || message.includes('Target page, context or browser has been closed')
+        ) return
+        throw error
     }
 }
 
-function asOutcome(operation) {
+function toOutcome(promise) {
+    return Promise.resolve(promise).then(
+        value => ({ status: 'fulfilled', value }),
+        reason => ({ status: 'rejected', reason }),
+    )
+}
+
+function callAsOutcome(operation) {
     try {
-        return Promise.resolve(operation()).then(
-            value => ({ status: 'fulfilled', value }),
-            reason => ({ status: 'rejected', reason }),
-        )
+        return toOutcome(operation())
     } catch (error) {
         return Promise.resolve({ status: 'rejected', reason: error })
     }
 }
 
 function attachCleanupError(primaryError, cleanupError) {
-    if (!primaryError || primaryError === cleanupError || typeof primaryError !== 'object') return
+    if (
+        !primaryError ||
+        primaryError === cleanupError ||
+        !['object', 'function'].includes(typeof primaryError)
+    ) return
+
     try {
-        if (primaryError.cleanupError === undefined) primaryError.cleanupError = cleanupError
-    } catch (_error) {}
+        if (primaryError.cleanupError === undefined) {
+            primaryError.cleanupError = cleanupError
+        }
+    } catch (error) {}
 }
 
-function createLifecycleControl(parentSignal, timeoutMs) {
-    const controller = new AbortController()
+function createLifecycleControl(signal, timeoutMs) {
     let error
+    let resolveControl
     let released = false
-    let resolveOutcome
+    let listenerInstalled = false
+    const controller = new AbortController()
     const outcome = new Promise(resolve => {
-        resolveOutcome = resolve
+        resolveControl = resolve
     })
-
     const stop = nextError => {
-        if (error) return
+        if (error) return error
         error = nextError
-        try {
-            controller.abort(error)
-        } catch (_error) {
-            controller.abort()
-        }
-        resolveOutcome({ status: 'rejected', reason: error })
+        controller.abort(error)
+        resolveControl({ status: 'rejected', reason: error })
+        return error
     }
     const onAbort = () => stop(serviceError('REQUEST_ABORTED', 499, false))
     const timer = setTimeout(
@@ -72,38 +82,127 @@ function createLifecycleControl(parentSignal, timeoutMs) {
         timeoutMs,
     )
 
-    if (parentSignal) parentSignal.addEventListener('abort', onAbort, { once: true })
-    if (parentSignal?.aborted) onAbort()
+    try {
+        if (signal) {
+            signal.addEventListener('abort', onAbort, { once: true })
+            listenerInstalled = true
+        }
+    } catch (setupError) {
+        clearTimeout(timer)
+        throw setupError
+    }
+    if (signal?.aborted) onAbort()
 
     return {
         outcome,
-        signal: controller.signal,
         get error() {
             return error
+        },
+        get signal() {
+            return controller.signal
         },
         release() {
             if (released) return
             released = true
             clearTimeout(timer)
-            parentSignal?.removeEventListener('abort', onAbort)
+            if (listenerInstalled) signal.removeEventListener('abort', onAbort)
         },
     }
 }
 
-function observeLateContext(creationOutcome, primaryError) {
-    void creationOutcome.then(async outcome => {
+function cleanupTimeoutError(resource) {
+    return serviceError(`BROWSER_${String(resource).toUpperCase()}_CLEANUP_TIMEOUT`, 503, true)
+}
+
+async function runBrowserCleanup(resource, operation, {
+    cleanupTimeoutMs,
+    metrics,
+    onCleanupTimeout,
+} = {}) {
+    const finishMetric = (() => {
+        try {
+            return metrics?.startBrowserCleanup?.(resource) || (() => {})
+        } catch (_error) {
+            return () => {}
+        }
+    })()
+    const finishCleanupMetric = details => {
+        try {
+            finishMetric(details)
+        } catch (_error) {}
+    }
+    const cleanupOutcome = callAsOutcome(operation)
+    const timeoutMs = Number(cleanupTimeoutMs)
+
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+        const result = await cleanupOutcome
+        finishCleanupMetric({ outcome: result.status === 'fulfilled' ? 'success' : 'failure' })
+        if (result.status === 'rejected') throw result.reason
+        return result.value
+    }
+
+    let timer = null
+    const timeout = new Promise(resolve => {
+        timer = setTimeout(() => resolve({ status: 'timeout' }), timeoutMs)
+    })
+    const result = await Promise.race([cleanupOutcome, timeout])
+    if (timer !== null) clearTimeout(timer)
+
+    if (result.status === 'timeout') {
+        finishCleanupMetric({ outcome: 'timeout', durationMs: timeoutMs, settled: false })
+        void cleanupOutcome.then(() => finishCleanupMetric({ settled: true }))
+        try {
+            onCleanupTimeout?.(resource, cleanupOutcome)
+        } catch (_error) {}
+        throw cleanupTimeoutError(resource)
+    }
+    finishCleanupMetric({ outcome: result.status === 'fulfilled' ? 'success' : 'failure' })
+    if (result.status === 'rejected') throw result.reason
+    return result.value
+}
+
+async function safeCloseContext(context, options) {
+    return runBrowserCleanup('context', () => closeContext(context), options)
+}
+
+async function safeClosePage(page, primaryError, options) {
+    try {
+        return await runBrowserCleanup('page', () => closePage(page), options)
+    } catch (error) {
+        if (primaryError) {
+            attachCleanupError(primaryError, error)
+            return undefined
+        }
+        throw error
+    }
+}
+
+function observeLateAcquisition(creationOutcome, primaryError, cleanupOptions) {
+    void creationOutcome.then(outcome => {
         if (outcome.status !== 'fulfilled') return
-        const cleanup = await asOutcome(() => safeCloseContext(outcome.value))
-        if (cleanup.status === 'rejected') attachCleanupError(primaryError, cleanup.reason)
+
+        void safeCloseContext(outcome.value, cleanupOptions)
+            .catch(error => attachCleanupError(primaryError, error))
     })
 }
 
-async function withBrowserContext({ browser, proxy, signal, timeoutMs }, operation) {
+async function withBrowserContext({
+    browser,
+    proxy,
+    signal,
+    timeoutMs,
+    cleanupTimeoutMs,
+    metrics,
+    onCleanupTimeout,
+    onOperationDetached,
+}, operation) {
     const control = createLifecycleControl(signal, timeoutMs)
+    const cleanupOptions = { cleanupTimeoutMs, metrics, onCleanupTimeout }
+
     try {
         if (control.error) throw control.error
 
-        const creationOutcome = asOutcome(() => browser.newContext({
+        const creationOutcome = callAsOutcome(() => browser.newContext({
             proxy: proxy ? {
                 server: `http://${proxy.host}:${proxy.port}`,
                 username: proxy.username,
@@ -111,86 +210,81 @@ async function withBrowserContext({ browser, proxy, signal, timeoutMs }, operati
             } : undefined,
         }))
         const acquisition = await Promise.race([creationOutcome, control.outcome])
+
         if (acquisition.status === 'rejected') {
             if (acquisition.reason === control.error) {
-                observeLateContext(creationOutcome, acquisition.reason)
+                try {
+                    onCleanupTimeout?.('context', creationOutcome)
+                } catch (_error) {}
+                observeLateAcquisition(creationOutcome, acquisition.reason, cleanupOptions)
             }
             throw acquisition.reason
         }
 
         const context = acquisition.value
         const operationOutcome = control.error
-            ? { status: 'rejected', reason: control.error }
+            ? Promise.resolve({ status: 'rejected', reason: control.error })
+            : callAsOutcome(() => operation(context, { signal: control.signal }))
+        const winner = control.error
+            ? { source: 'operation', result: await operationOutcome }
             : await Promise.race([
-                asOutcome(() => operation(context, control.signal)),
-                control.outcome,
+                operationOutcome.then(result => ({ source: 'operation', result })),
+                control.outcome.then(result => ({ source: 'control', result })),
             ])
-
-        const primaryError = operationOutcome.status === 'rejected'
-            ? operationOutcome.reason
-            : null
-        const cleanupOutcome = asOutcome(() => safeCloseContext(context))
-        const cleanup = await Promise.race([cleanupOutcome, control.outcome])
-
-        if (primaryError) {
-            if (cleanup.status === 'rejected') attachCleanupError(primaryError, cleanup.reason)
-            throw primaryError
+        const operationResult = winner.result
+        if (winner.source !== 'operation') {
+            try {
+                onOperationDetached?.(operationOutcome)
+            } catch (_error) {}
         }
-        if (cleanup.status === 'rejected') throw cleanup.reason
-        return operationOutcome.value
+        const finalState = {
+            primaryError: operationResult.status === 'rejected'
+                ? operationResult.reason
+                : undefined,
+        }
+        const cleanupResult = await callAsOutcome(
+            () => safeCloseContext(context, cleanupOptions),
+        )
+        let operationCleanupResult = { status: 'fulfilled' }
+        if (winner.source !== 'operation') {
+            if (Number.isFinite(Number(cleanupTimeoutMs)) && Number(cleanupTimeoutMs) > 0) {
+                operationCleanupResult = await callAsOutcome(() => runBrowserCleanup(
+                    'operation',
+                    () => operationOutcome.then(() => undefined),
+                    cleanupOptions,
+                ))
+            } else {
+                try {
+                    onCleanupTimeout?.('operation', operationOutcome)
+                } catch (_error) {}
+            }
+        }
+
+        if (finalState.primaryError) {
+            if (cleanupResult.status === 'rejected') {
+                attachCleanupError(finalState.primaryError, cleanupResult.reason)
+            }
+            if (operationCleanupResult.status === 'rejected') {
+                attachCleanupError(finalState.primaryError, operationCleanupResult.reason)
+            }
+            throw finalState.primaryError
+        }
+        if (cleanupResult.status === 'rejected') {
+            finalState.primaryError = cleanupResult.reason
+            throw cleanupResult.reason
+        }
+        if (operationCleanupResult.status === 'rejected') throw operationCleanupResult.reason
+
+        return operationResult.value
     } finally {
         control.release()
     }
 }
 
-const { startTurnstileSolver } = require('./turnstile')
-
-async function withBrowserPage(options, operation) {
-    return withBrowserContext(options, async (context, taskSignal) => {
-        const page = await context.newPage()
-        const listeners = []
-        const on = (event, listener) => {
-            page.on(event, listener)
-            listeners.push([event, listener])
-            return listener
-        }
-
-        // Replicate puppeteer-real-browser's `turnstile: true` behavior: keep
-        // clicking the Turnstile checkbox until the challenge resolves.
-        const stopTurnstile = startTurnstileSolver(page)
-
-        // Replicate puppeteer-real-browser's screenX/screenY stealth patch.
-        await page.addInitScript(() => {
-            Object.defineProperty(MouseEvent.prototype, 'screenX', {
-                get: function () {
-                    return this.clientX + window.screenX
-                },
-            })
-            Object.defineProperty(MouseEvent.prototype, 'screenY', {
-                get: function () {
-                    return this.clientY + window.screenY
-                },
-            })
-        })
-
-        try {
-            return await operation(page, { signal: taskSignal, on })
-        } finally {
-            stopTurnstile()
-            for (const [event, listener] of listeners) {
-                try {
-                    page.off(event, listener)
-                } catch (_error) {}
-            }
-            await safeClosePage(page)
-        }
-    })
-}
-
 module.exports = {
+    serviceError,
+    runBrowserCleanup,
     safeCloseContext,
     safeClosePage,
-    serviceError,
     withBrowserContext,
-    withBrowserPage,
 }

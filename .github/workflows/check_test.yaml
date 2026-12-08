@@ -8,6 +8,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     strategy:
       matrix:
@@ -21,8 +22,38 @@ jobs:
           cache: "npm"
       - name: Install dependencies
         run: |
-          npm install
-          sudo apt-get install -y libnss3 libatk-bridge2.0-0 libxcomposite1 libxdamage1 libxrandr2 libgbm1 libasound2t64 libpangocairo-1.0-0 libatk1.0-0 libatk-bridge2.0-0 libgtk-3-0 xvfb
+          npm ci --fetch-timeout=60000 --fetch-retries=1
 
       - name: Run a test
-        run: npm test
+        run: npm test -- --runInBand
+
+      - name: Build the packaged Camoufox runtime
+        run: timeout 1200s docker build --tag cf-clearance-scraper:ci .
+
+      - name: Exercise browser modes in the packaged runtime
+        run: |
+          for suite in sourceBrowser browserModes; do
+            timeout 180s docker run --rm --init --network none \
+              --cpus 1 --memory 2g --memory-swap 2g --pids-limit 384 --shm-size 256m \
+              --env RUN_SOURCE_BROWSER_INTEGRATION=true \
+              --env BROWSER_HEADLESS=true --env BROWSER_DISABLE_XVFB=true \
+              --entrypoint node cf-clearance-scraper:ci --max-old-space-size=768 \
+              node_modules/.bin/jest "tests/${suite}.integration.test.js" --runInBand
+          done
+
+      - name: Verify browser recovery within a 2 GiB container
+        run: |
+          trap 'docker rm -f cf-browser-recovery cf-redis-recovery >/dev/null 2>&1 || true' EXIT
+          timeout 30s docker run -d --name cf-redis-recovery --network none \
+            --cpus 0.2 --memory 96m --memory-swap 96m --pids-limit 32 \
+            --entrypoint timeout redis:7-alpine 300 \
+            redis-server --bind 127.0.0.1 --port 16379 --save '' --appendonly no \
+            --maxmemory 64mb --maxmemory-policy noeviction
+          timeout 180s docker run --rm --init --name cf-browser-recovery \
+            --network container:cf-redis-recovery --cpus 1.5 \
+            --memory 2g --memory-swap 2g --pids-limit 512 --shm-size 1g \
+            --env RUN_REDIS_INTEGRATION=true --env RUN_SOURCE_BROWSER_INTEGRATION=true \
+            --env REDIS_HOST=127.0.0.1 --env REDIS_PORT=16379 --env REDIS_DB=15 \
+            --env BROWSER_HEADLESS=true --env BROWSER_DISABLE_XVFB=true \
+            --entrypoint node cf-clearance-scraper:ci \
+            node_modules/.bin/jest tests/browserRecovery.integration.test.js --runInBand

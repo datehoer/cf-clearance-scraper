@@ -1,5 +1,9 @@
 node_modules
-npm-debug.log*
+workspace/
+.venv-browser/
+__pycache__/
+.worktrees/
+native/**/target/
 .env
 .env.*
 !.env.example

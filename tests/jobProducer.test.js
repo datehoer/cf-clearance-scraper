@@ -99,6 +99,33 @@ function makeFixture(overrides = {}) {
     }
 }
 
+test('a caller budget shortens the same persisted absolute deadline', async () => {
+    const f = makeFixture()
+    const submission = f.submit({ mode: 'turnstile-min', url: 'https://example.test' },
+        { requestId: 'request-1', requestTimeoutMs: 3000 })
+    await flushPromises()
+    expect(f.queue.add.mock.calls[0][1].deadlineAt).toBe(4000)
+    f.waiting.resolve({ resultKey: 'result-1' })
+    await submission
+})
+
+test.each([['turnstile-min',175000],['source',80000]])('caller cannot enlarge the configured %s deadline', async (mode,limit) => {
+    const f = makeFixture({dependencies:{sourceRequestDeadlineMs:80000}})
+    f.waiting.resolve({})
+    await f.submit({mode}, {requestTimeoutMs:900000})
+    expect(f.queue.add.mock.calls[0][1].deadlineAt).toBe(1000+limit)
+})
+
+test('caller budget expires active work and writes cancellation before the global deadline', async () => {
+    const f = makeFixture()
+    f.job.getState.mockResolvedValue('active')
+    const pending = track(f.submit({mode:'turnstile-min'},{requestTimeoutMs:500}))
+    await jest.advanceTimersByTimeAsync(500)
+    expect((await pending.completion).value.code).toBe('REQUEST_TIMEOUT')
+    expect(f.redis.set).toHaveBeenCalledWith('cfcs:cancel:request-1','1','EX',175)
+    expect(f.job.remove).not.toHaveBeenCalled()
+})
+
 async function capturedError(promise) {
     try {
         await promise
@@ -117,19 +144,48 @@ afterEach(() => {
     jest.useRealTimers()
 })
 
-test.each([[50, 50], [200000, 175000]])(
-    'caps the queued job and producer wait for a %i ms caller budget',
-    async (requestTimeoutMs, expectedMs) => {
-        const fixture = makeFixture()
-        const result = capturedError(fixture.submit({ mode: 'source' }, { requestTimeoutMs }))
-        await jest.advanceTimersByTimeAsync(0)
-        expect(fixture.queue.add.mock.calls[0][1].deadlineAt).toBe(1000 + expectedMs)
-        expect(fixture.job.waitUntilFinished).toHaveBeenCalledWith(fixture.queueEvents, expectedMs)
-        fixture.job.getState.mockResolvedValue('active')
-        await jest.advanceTimersByTimeAsync(expectedMs)
-        await expect(result).resolves.toMatchObject({ code: 'REQUEST_TIMEOUT', statusCode: 504 })
-    },
-)
+test('source defaults expire active work at 80 seconds and mark it cancelled', async () => {
+    const f = makeFixture({ dependencies: { sourceRequestDeadlineMs: undefined, sourceQueueWaitTimeoutMs: undefined } })
+    f.job.getState.mockResolvedValue('active')
+    const pending = track(f.submit({ mode: 'source' }))
+    await jest.advanceTimersByTimeAsync(80000)
+    expect((await pending.completion).value).toMatchObject({ code: 'REQUEST_TIMEOUT' })
+    expect(f.queue.add.mock.calls[0][1].deadlineAt).toBe(81000)
+    expect(f.queue.add.mock.calls[0][2].attempts).toBe(1)
+    expect(f.redis.set).toHaveBeenCalledTimes(1)
+})
+
+test('source defaults remove unstarted work after 10 seconds', async () => {
+    const f = makeFixture({ dependencies: { sourceRequestDeadlineMs: undefined, sourceQueueWaitTimeoutMs: undefined } })
+    const pending = track(f.submit({ mode: 'source' }))
+    await jest.advanceTimersByTimeAsync(10000)
+    expect((await pending.completion).value).toMatchObject({ code: 'QUEUE_TIMEOUT' })
+    expect(f.job.remove).toHaveBeenCalledTimes(1)
+})
+
+test('other modes keep the configured request deadline and retry count', async () => {
+    const f = makeFixture({ dependencies: { sourceRequestDeadlineMs: undefined, sourceQueueWaitTimeoutMs: undefined } })
+    f.waiting.resolve({})
+    await f.submit({ mode: 'waf-session' })
+    expect(f.queue.add.mock.calls[0][1].deadlineAt).toBe(176000)
+    expect(f.queue.add.mock.calls[0][2].attempts).toBe(2)
+})
+
+test('preserves non-retryable budget exhaustion through the BullMQ failure message', async () => {
+    const f = makeFixture()
+    const pending = track(f.submit({ mode: 'turnstile-min' }))
+    f.waiting.reject(new Error('Insufficient time remaining for a retry'))
+    expect((await pending.completion).value).toMatchObject({
+        code: 'RETRY_BUDGET_EXHAUSTED', statusCode: 504, retryable: false,
+    })
+})
+
+test.each(['SOURCE_CHALLENGE_TIMEOUT', 'SOURCE_NAVIGATION_FAILED'])('preserves safe %s classification across BullMQ', async code => {
+    const f = makeFixture()
+    const pending = capturedError(f.submit({ mode: 'source' }))
+    f.waiting.reject(new Error(code))
+    expect(await pending).toMatchObject({ code, statusCode: 504, retryable: false })
+})
 
 test('factory exposes a producer object with a submit method', () => {
     const producer = createJobProducer({
@@ -143,6 +199,8 @@ test('factory exposes a producer object with a submit method', () => {
         maxWaiting: 100,
         queueWaitTimeoutMs: 110000,
         requestDeadlineMs: 175000,
+        sourceRequestDeadlineMs: 175000,
+        sourceQueueWaitTimeoutMs: 110000,
         attempts: 2,
         backoffMs: 1000,
     })
@@ -244,7 +302,6 @@ test('adds one versioned encrypted job with the absolute deadline and retention 
         },
         {
             jobId: 'request-1',
-            // Source callers retry themselves, so the queued job gets one attempt.
             attempts: 1,
             backoff: { type: 'exponential', delay: 1000 },
             removeOnComplete: { age: 300, count: 1000 },
@@ -831,7 +888,7 @@ test('maps a pre-deadline BullMQ failure to a safe code-less HTTP 500', async ()
     expect(jest.getTimerCount()).toBe(0)
 })
 
-test('maps an exhausted BullMQ BROWSER_TIMEOUT to a retryable HTTP 504', async () => {
+test('maps an exhausted BullMQ BROWSER_TIMEOUT to a non-retryable HTTP 504', async () => {
     const fixture = makeFixture()
     const errorPromise = capturedError(fixture.submit({ mode: 'source' }))
     await flushPromises()
@@ -842,9 +899,123 @@ test('maps an exhausted BullMQ BROWSER_TIMEOUT to a retryable HTTP 504', async (
     expect(error).toMatchObject({
         code: 'BROWSER_TIMEOUT',
         statusCode: 504,
-        retryable: true,
+        retryable: false,
     })
     expect(error.message).toBe('The browser operation timed out')
+    expect(fixture.resultStore.take).not.toHaveBeenCalled()
+    expect(jest.getTimerCount()).toBe(0)
+})
+
+test('maps an exhausted BullMQ BROWSER_NOT_READY to a retryable HTTP 503', async () => {
+    const fixture = makeFixture()
+    const errorPromise = capturedError(fixture.submit({ mode: 'source' }))
+    await flushPromises()
+
+    fixture.waiting.reject(new Error('Browser is not ready'))
+    const error = await errorPromise
+
+    expect(error).toMatchObject({
+        code: 'BROWSER_NOT_READY',
+        statusCode: 503,
+        retryable: true,
+    })
+    expect(error.message).toBe('The browser is temporarily unavailable')
+    expect(fixture.resultStore.take).not.toHaveBeenCalled()
+    expect(jest.getTimerCount()).toBe(0)
+})
+
+test('maps a Worker deadline failure before the local deadline to retryable HTTP 504', async () => {
+    const fixture = makeFixture()
+    const errorPromise = capturedError(fixture.submit({ mode: 'source' }))
+    await flushPromises()
+
+    expect(fixture.queue.add).toHaveBeenCalledWith(
+        'browser-job',
+        expect.objectContaining({ deadlineAt: 176000 }),
+        expect.any(Object),
+    )
+    expect(fixture.clock.now()).toBe(1000)
+
+    fixture.waiting.reject(new Error('Request deadline exceeded'))
+    const error = await errorPromise
+
+    expect(error).toMatchObject({
+        code: 'REQUEST_TIMEOUT',
+        statusCode: 504,
+        retryable: true,
+    })
+    expect(error.message).toBe('The request deadline was exceeded')
+    expect(fixture.resultStore.take).not.toHaveBeenCalled()
+    expect(jest.getTimerCount()).toBe(0)
+})
+
+test('maps an exhausted result-persistence Redis failure to a retryable HTTP 503', async () => {
+    const fixture = makeFixture()
+    const errorPromise = capturedError(fixture.submit({ mode: 'source' }))
+    await flushPromises()
+
+    fixture.waiting.reject(new Error('REDIS_UNAVAILABLE'))
+    const error = await errorPromise
+
+    expect(error).toMatchObject({
+        code: 'REDIS_UNAVAILABLE',
+        statusCode: 503,
+        retryable: true,
+    })
+    expect(error.message).toBe('The distributed queue is temporarily unavailable')
+    expect(fixture.resultStore.take).not.toHaveBeenCalled()
+    expect(jest.getTimerCount()).toBe(0)
+})
+
+test('lets the absolute deadline win over a result-persistence Redis failure', async () => {
+    const fixture = makeFixture()
+    fixture.job.getState.mockResolvedValue('active')
+    const submitted = track(fixture.submit({ mode: 'source' }))
+    await flushPromises(20)
+    expect(fixture.job.waitUntilFinished).toHaveBeenCalledTimes(1)
+
+    await jest.advanceTimersByTimeAsync(175000)
+    const outcome = await submitted.completion
+    fixture.waiting.reject(new Error('REDIS_UNAVAILABLE'))
+    await flushPromises()
+
+    expect(outcome.value).toMatchObject({
+        code: 'REQUEST_TIMEOUT',
+        statusCode: 504,
+        retryable: true,
+    })
+    expect(fixture.resultStore.take).not.toHaveBeenCalled()
+    expect(jest.getTimerCount()).toBe(0)
+})
+
+test('keeps a near-miss result-persistence reason as a sanitized HTTP 500', async () => {
+    const fixture = makeFixture()
+    const errorPromise = capturedError(fixture.submit({ mode: 'source' }))
+    await flushPromises()
+
+    fixture.waiting.reject(new Error('REDIS_UNAVAILABLE upstream'))
+    const error = await errorPromise
+
+    expect(error).toMatchObject({ statusCode: 500, retryable: false })
+    expect(Object.hasOwn(error, 'code')).toBe(false)
+    expect(error.message).toBe('The request could not be completed')
+    expect(error.message).not.toContain('upstream')
+    expect(fixture.resultStore.take).not.toHaveBeenCalled()
+    expect(jest.getTimerCount()).toBe(0)
+})
+
+test('keeps a near-miss Worker deadline reason as a sanitized HTTP 500', async () => {
+    const fixture = makeFixture()
+    const errorPromise = capturedError(fixture.submit({ mode: 'source' }))
+    await flushPromises()
+
+    fixture.waiting.reject(new Error('Request deadline exceeded upstream'))
+    const error = await errorPromise
+
+    expect(error).toMatchObject({ statusCode: 500, retryable: false })
+    expect(Object.hasOwn(error, 'code')).toBe(false)
+    expect(error.message).toBe('The request could not be completed')
+    expect(error.message).not.toContain('upstream')
     expect(fixture.resultStore.take).not.toHaveBeenCalled()
     expect(jest.getTimerCount()).toBe(0)
 })
@@ -1020,29 +1191,4 @@ test('observes a late cancellation write rejection after returning the primary a
     cancellationWrite.reject(new Error('redis://user:secret@redis.internal'))
     await flushPromises()
     expect(jest.getTimerCount()).toBe(0)
-})
-
-test('gives source jobs the tighter source deadline and a single attempt', async () => {
-    const fixture = makeFixture({
-        dependencies: { sourceRequestDeadlineMs: 80000, sourceQueueWaitTimeoutMs: 5000 },
-    })
-    const submitted = track(fixture.submit({ mode: 'source' }, { requestId: 'request-source' }))
-    await flushPromises()
-
-    expect(fixture.queue.add.mock.calls[0][1].deadlineAt).toBe(1000 + 80000)
-    expect(fixture.queue.add.mock.calls[0][2].attempts).toBe(1)
-
-    // Token jobs keep the general budget and their retry attempts.
-    const tokenFixture = makeFixture()
-    const tokenSubmitted = track(tokenFixture.submit({ mode: 'turnstile-min' }, { requestId: 'request-token' }))
-    await flushPromises()
-    expect(tokenFixture.queue.add.mock.calls[0][1].deadlineAt).toBe(1000 + 175000)
-    expect(tokenFixture.queue.add.mock.calls[0][2].attempts).toBe(2)
-
-    tokenFixture.job.waitUntilFinished.mockResolvedValue({ code: 200 })
-    await jest.advanceTimersByTimeAsync(0)
-    await tokenSubmitted.completion
-    fixture.job.waitUntilFinished.mockResolvedValue({ code: 200 })
-    await jest.advanceTimersByTimeAsync(175000)
-    await submitted.completion
 })
