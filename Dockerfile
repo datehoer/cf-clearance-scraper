@@ -72,7 +72,10 @@ RUN timeout 300s npm ci --fetch-timeout=60000 --fetch-retries=1
 COPY . .
 COPY --from=cfsolve-builder /out/ /opt/cfsolve/
 
-RUN chmod 755 /app/docker-entrypoint.sh && install -d -m 1777 /tmp/.X11-unix
+# A restrictive host umask can leave the build context unreadable for USER node.
+RUN chmod -R a+rX /app /opt/cfsolve \
+    && chmod 755 /app/docker-entrypoint.sh \
+    && install -d -m 1777 /tmp/.X11-unix
 
 USER node
 
