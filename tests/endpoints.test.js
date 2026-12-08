@@ -1,62 +1,92 @@
-process.env.NODE_ENV = 'development'
-const server = require('../src/index')
-const request = require("supertest")
+const path = require('path')
 
-beforeAll(async () => {
-    while (!global.browser) {
-        await new Promise(resolve => setTimeout(resolve, 1000));
+require('dotenv').config({ path: path.join(__dirname, '..', '.env') })
+
+const REQUEST_TIMEOUT_MS = 260000
+const TEST_TIMEOUT_MS = 270000
+
+const cases = [
+    {
+        name: 'Scraping Page Source from Cloudflare Protection',
+        body: {
+            url: 'https://nopecha.com/demo/cloudflare',
+            mode: 'source',
+        },
+    },
+    {
+        name: 'Creating a Turnstile Token With Site Key [min]',
+        body: {
+            url: 'https://turnstile.zeroclover.io/',
+            siteKey: '0x4AAAAAAAEwzhD6pyKkgXC0',
+            mode: 'turnstile-min',
+        },
+    },
+    {
+        name: 'Creating a Turnstile Token With Site Key [max]',
+        body: {
+            url: 'https://turnstile.zeroclover.io/',
+            mode: 'turnstile-max',
+        },
+    },
+    {
+        name: 'Create Cloudflare WAF Session',
+        body: {
+            url: 'https://nopecha.com/demo/cloudflare',
+            mode: 'waf-session',
+        },
+    },
+    {
+        name: 'Create AWS WAF Session Without Browser',
+        body: {
+            url: 'https://careers.ibm.com/en_US/careers/SearchJobs/?jobOffset=0',
+            mode: 'waf-session',
+            engine: 'vm',
+        },
+    },
+]
+
+function resolveEndpoint(baseUrl) {
+    const endpoint = new URL(baseUrl)
+    if (endpoint.pathname === '/' || endpoint.pathname === '') {
+        endpoint.pathname = '/cf-clearance-scraper'
     }
-}, 30000);
+    return endpoint.toString()
+}
 
+async function postScrape(endpoint, body) {
+    const headers = { 'content-type': 'application/json' }
+    if (process.env.CLIENT_KEY) headers['x-client-key'] = process.env.CLIENT_KEY
 
-afterAll(async () => {
-    global.finished = true
-    await global.browser.close()
+    const response = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    })
+    const text = await response.text()
+    let result
+    try {
+        result = JSON.parse(text)
+    } catch {
+        const contentType = response.headers.get('content-type') || 'unknown'
+        const bodyBytes = Buffer.byteLength(text)
+        throw new Error(
+            `E2E target returned non-JSON HTTP ${response.status}; content-type=${contentType}; bodyBytes=${bodyBytes}`,
+        )
+    }
+
+    expect(response.status).toBe(200)
+    expect(result.code).toBe(200)
+}
+
+const describeExternal = process.env.E2E_BASE_URL ? describe : describe.skip
+
+describeExternal('external synchronous API', () => {
+    const endpoint = process.env.E2E_BASE_URL
+        ? resolveEndpoint(process.env.E2E_BASE_URL)
+        : null
+
+    test.each(cases)('$name', async ({ body }) => {
+        await postScrape(endpoint, body)
+    }, TEST_TIMEOUT_MS)
 })
-
-
-test('Scraping Page Source from Cloudflare Protection', async () => {
-    return request(server)
-        .post("/cf-clearance-scraper")
-        .send({
-            url: 'https://nopecha.com/demo/cloudflare',
-            mode: "source"
-        })
-        .expect(200)
-        .then(response => { expect(response.body.code).toEqual(200); })
-}, 60000)
-
-
-test('Creating a Turnstile Token With Site Key [min]', async () => {
-    return request(server)
-        .post("/cf-clearance-scraper")
-        .send({
-            url: 'https://turnstile.zeroclover.io/',
-            siteKey: "0x4AAAAAAAEwzhD6pyKkgXC0",
-            mode: "turnstile-min"
-        })
-        .expect(200)
-        .then(response => { expect(response.body.code).toEqual(200); })
-}, 60000)
-
-test('Creating a Turnstile Token With Site Key [max]', async () => {
-    return request(server)
-        .post("/cf-clearance-scraper")
-        .send({
-            url: 'https://turnstile.zeroclover.io/',
-            mode: "turnstile-max"
-        })
-        .expect(200)
-        .then(response => { expect(response.body.code).toEqual(200); })
-}, 60000)
-
-test('Create Cloudflare WAF Session', async () => {
-    return request(server)
-        .post("/cf-clearance-scraper")
-        .send({
-            url: 'https://nopecha.com/demo/cloudflare',
-            mode: "waf-session"
-        })
-        .expect(200)
-        .then(response => { expect(response.body.code).toEqual(200); })
-}, 60000)

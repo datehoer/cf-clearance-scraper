@@ -1,13 +1,24 @@
 const { buildBrowserLaunchOptions } = require('../src/module/browserLaunchOptions')
 
-test('rejects an inaccessible Chromium path before calling the launcher', () => {
-    expect(() => buildBrowserLaunchOptions({
-        CHROME_PATH: '/definitely-not-a-browser-binary',
-    })).toThrow(expect.objectContaining({ code: 'CHROME_EXECUTABLE_INVALID' }))
+test('uses headed Camoufox defaults without Chromium fingerprint flags', () => {
+    expect(buildBrowserLaunchOptions({})).toEqual({ headless: false })
 })
 
-test('preserves safe Chrome defaults and local-only debugging', () => {
-    const options = buildBrowserLaunchOptions({ CHROME_PATH: process.execPath })
-    expect(options.executablePath).toBe(process.execPath)
-    expect(options.args).toContain('--remote-debugging-address=127.0.0.1')
+test.each(['true', 'new', 'shell', '1'])('normalizes headless %s for Firefox', value => {
+    expect(buildBrowserLaunchOptions({ BROWSER_HEADLESS: value }).headless).toBe(true)
+})
+
+test('uses an explicitly configured Camoufox executable', () => {
+    expect(buildBrowserLaunchOptions({ CAMOUFOX_EXECUTABLE: process.execPath }))
+        .toEqual({ headless: false, executablePath: process.execPath })
+})
+
+test('rejects a missing configured browser before launching', () => {
+    expect(() => buildBrowserLaunchOptions({ CAMOUFOX_EXECUTABLE: '/nonexistent/camoufox' }))
+        .toThrow(expect.objectContaining({ code: 'CAMOUFOX_EXECUTABLE_INVALID' }))
+})
+
+test('rejects a missing configured Python before launching', () => {
+    expect(() => buildBrowserLaunchOptions({ CAMOUFOX_PYTHON: '/nonexistent/python' }))
+        .toThrow(expect.objectContaining({ code: 'CAMOUFOX_PYTHON_INVALID' }))
 })

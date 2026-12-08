@@ -1,46 +1,59 @@
+# Single-process mode (no Redis): remove the `redis` service, drop the
+# depends_on/redis environment entries, and unset REDIS_HOST. Browser work is
+# then bounded by BROWSER_LIMIT and no queue encryption key is needed. See the
+# "Single-process mode (no Redis)" section in README.md.
+
 services:
+  redis:
+    image: redis:6.2-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 2s
+
   cf-clearance-scraper:
     build: .
-    image: cf-clearance-scraper:clark-v2
-    container_name: cf-clearance-scraper
-    restart: unless-stopped
-    stop_grace_period: 20s
-    shm_size: 1gb
-    mem_limit: 2g
-    memswap_limit: 3g
-    logging:
-      driver: json-file
-      options:
-        max-size: 100m
-        max-file: '3'
+    init: true
+    stop_grace_period: 280s
     ports:
-    - ${BIND_ADDRESS:-127.0.0.1}:3000:3000
+      - "3000:3000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    cpus: 0.8
+    mem_limit: 2g
+    memswap_limit: 2g
+    pids_limit: 384
+    shm_size: 256m
     environment:
-      PORT: '3000'
-      BROWSER_LIMIT: ${BROWSER_LIMIT:-5}
-      BROWSER_TIMEOUT_MS: ${BROWSER_TIMEOUT_MS:-60000}
-      BROWSER_START_TIMEOUT_MS: ${BROWSER_START_TIMEOUT_MS:-30000}
-      BROWSER_MAX_START_ATTEMPTS: ${BROWSER_MAX_START_ATTEMPTS:-3}
-      BROWSER_RETRY_DELAY_MS: ${BROWSER_RETRY_DELAY_MS:-3000}
-      SHUTDOWN_GRACE_MS: ${SHUTDOWN_GRACE_MS:-15000}
-      TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-0}
-      CLIENT_KEY: ${CLIENT_KEY:?CLIENT_KEY must be set}
-      AUTH_TOKEN: ${AUTH_TOKEN:-}
-      AUDIT_HASH_KEY: ${AUDIT_HASH_KEY:-}
-      ALLOW_UNAUTHENTICATED: 'false'
-      BROWSER_HEADLESS: ${BROWSER_HEADLESS:-false}
-      BROWSER_DISABLE_XVFB: ${BROWSER_DISABLE_XVFB:-false}
-      CLARK_FINGERPRINT: ${CLARK_FINGERPRINT:-}
-      CLARK_FINGERPRINT_PLATFORM: ${CLARK_FINGERPRINT_PLATFORM:-linux}
-      CLARK_FINGERPRINT_BRAND: ${CLARK_FINGERPRINT_BRAND:-Chrome}
-      CLARK_FINGERPRINT_BRAND_VERSION: ${CLARK_FINGERPRINT_BRAND_VERSION:-148.0.0.0}
-      CLARK_FINGERPRINT_TIMEZONE: ${CLARK_FINGERPRINT_TIMEZONE:-America/New_York}
-      CLARK_FINGERPRINT_LOCALE: ${CLARK_FINGERPRINT_LOCALE:-en-US}
-      CLARK_FINGERPRINT_NETWORK_PROFILE: ${CLARK_FINGERPRINT_NETWORK_PROFILE:-residential}
-    networks:
-    - default
-    - grok-gateway
-networks:
-  grok-gateway:
-    external: true
-    name: grok2api_default
+      PORT: "3000"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_DB: "5"
+      QUEUE_PREFIX: cfcs
+      QUEUE_NAME: cf-clearance-scraper-v1
+      WORKER_CONCURRENCY: "1"
+      QUEUE_MAX_WAITING: "100"
+      QUEUE_WAIT_TIMEOUT_MS: "110000"
+      BROWSER_TIMEOUT_MS: "120000"
+      REQUEST_DEADLINE_MS: "250000"
+      JOB_ATTEMPTS: "2"
+      JOB_BACKOFF_MS: "1000"
+      RESULT_TTL_SECONDS: "60"
+      MAX_RESULT_BYTES: "10485760"
+      RESULT_COMPRESSION: gzip
+      REDIS_MEMORY_REJECT_PERCENT: "85"
+      # LOCAL DEVELOPMENT ONLY. Replace this fixed key everywhere outside local Compose.
+      QUEUE_ENCRYPTION_KEY: "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="
+      CLIENT_KEY: "${CLIENT_KEY:-}"
+      AUTH_TOKEN: "${AUTH_TOKEN:-}"
+      BROWSER_HEADLESS: "false"
+      BROWSER_DISABLE_XVFB: "false"
+      BROWSER_RECYCLE_MAX_JOBS: "10"
+      BROWSER_RECYCLE_HEAP_USED_BYTES: "268435456"
+      BROWSER_RETRY_DELAY_MS: "3000"

@@ -1,27 +1,41 @@
 const dotenv = require('dotenv')
-const { connect } = require('./module/connectBrowser')
 
 const { createApp } = require('./app')
 const { loadConfig } = require('./config')
-const { buildBrowserLaunchOptions } = require('./module/browserLaunchOptions')
-const { createBrowserManager } = require('./module/browserManager')
+const { createHealthState } = require('./module/healthState')
 const { createLogger } = require('./module/logger')
-const { createMetrics } = require('./module/metrics')
+const {
+    createRequestTracker,
+    installLifecycle,
+} = require('./module/lifecycle')
+const { createRequestMetrics } = require('./module/requestMetrics')
+const { createLocalRuntime } = require('./queue/localRuntime')
+const { createQueueRuntime } = require('./queue/runtime')
 
-function listen(app, port, host) {
+const REQUEST_TIMEOUT_MS = 185000
+const SHUTDOWN_GRACE_MS = 270000
+
+function listenApp(app, port) {
     return new Promise((resolve, reject) => {
-        const server = app.listen(port, host)
-        const onError = error => reject(error)
-        server.once('error', onError)
-        server.once('listening', () => {
+        let settled = false
+        const server = app.listen(port, () => {
+            if (settled) return
+            settled = true
             server.removeListener('error', onError)
             resolve(server)
         })
+        const onError = error => {
+            if (settled) return
+            settled = true
+            reject(error)
+        }
+        server.once('error', onError)
     })
 }
 
 function closeServer(server) {
-    if (!server) return Promise.resolve()
+    if (!server || typeof server.close !== 'function') return Promise.resolve()
+
     return new Promise(resolve => {
         try {
             server.close(() => resolve())
@@ -33,104 +47,164 @@ function closeServer(server) {
 
 async function main(options = {}) {
     const processObject = options.process || process
-    const env = options.env || processObject.env
-    if (!options.skipDotenv) dotenv.config()
+    const environment = options.env ?? processObject.env ?? process.env
+    const loadEnvironment = options.loadEnvironment || (() => dotenv.config())
+    const loadConfiguration = options.loadConfig || loadConfig
+    const createRuntime = options.createQueueRuntime || createQueueRuntime
+    const createLocal = options.createLocalRuntime || createLocalRuntime
+    const createApplication = options.createApp || createApp
+    const createHealth = options.createHealthState || createHealthState
+    const createTracker = options.createRequestTracker || createRequestTracker
+    const createStructuredLogger = options.createLogger || createLogger
+    const createMetrics = options.createRequestMetrics || createRequestMetrics
+    const listen = options.listen || listenApp
+    const installShutdown = options.installLifecycle || installLifecycle
+    let logger = options.logger || null
+    let metrics = options.metrics || null
 
-    const config = options.config || loadConfig(env)
-    const logger = options.logger || createLogger({ pod: env.HOSTNAME || 'unknown' })
-    const metrics = options.metrics || createMetrics()
+    let runtime = null
     let server = null
-    let service = null
-    let shutdownPromise = null
-
-    const shutdown = signal => {
-        if (shutdownPromise) return shutdownPromise
-        shutdownPromise = (async () => {
-            logger.info({ event: 'shutdown_started', signal })
-            service?.beginDraining()
-            service?.abortAll()
-            const cleanup = Promise.allSettled([
-                closeServer(server),
-                browserManager.close(),
-            ])
-            const timeout = new Promise(resolve => {
-                const timer = setTimeout(resolve, config.shutdownGraceMs)
-                timer.unref?.()
-            })
-            await Promise.race([cleanup, timeout])
-            server?.closeAllConnections?.()
-            logger.info({ event: 'shutdown_completed', signal })
-        })()
-        return shutdownPromise
-    }
-
-    const browserManager = createBrowserManager({
-        connect: options.connect || connect,
-        launchOptions: options.launchOptions || buildBrowserLaunchOptions(env),
-        retryDelayMs: config.browserRetryDelayMs,
-        startTimeoutMs: config.browserStartTimeoutMs,
-        maxStartAttempts: config.browserMaxStartAttempts,
-        logger,
-        metrics,
-        onFatal(error) {
-            logger.error({
-                event: 'browser_fatal',
-                errorCode: error?.code || 'BROWSER_START_FAILED',
-                error,
-            })
-            void shutdown('browser-fatal').finally(() => {
-                if (options.exitOnFatal === false) return
-                processObject.exit(1)
-            })
-        },
+    let health = options.health || null
+    let requestTracker = options.requestTracker || null
+    let lifecycle = null
+    let listenStarted = false
+    let serverPublished = false
+    let resolveServerRendezvous
+    const serverRendezvous = new Promise(resolve => {
+        resolveServerRendezvous = resolve
     })
 
-    try {
-        await browserManager.start()
-        service = createApp({ config, browserManager, logger, metrics })
-        server = await (options.listen || listen)(service.app, config.port, config.host)
-        server.requestTimeout = config.browserTimeoutMs + 5000
+    function publishServer(value) {
+        if (serverPublished) return
+        serverPublished = true
+        resolveServerRendezvous(value)
+    }
 
-        const handleSignal = signal => {
-            void shutdown(signal).finally(() => {
-                processObject.exitCode = 0
+    async function attemptCleanup(operation) {
+        try {
+            await Promise.resolve(operation())
+        } catch (_error) {
+            // Startup cleanup must preserve the original outcome.
+        }
+    }
+
+    async function disposeLifecycle() {
+        await attemptCleanup(() => lifecycle?.dispose?.())
+    }
+
+    function isStartupInterrupted() {
+        return lifecycle?.isShuttingDown?.() === true
+    }
+
+    async function stopInterruptedStartup() {
+        publishServer(server)
+        if (server !== null) {
+            await attemptCleanup(() => health?.setHttpStarted?.(false))
+        }
+        if (typeof lifecycle?.shutdown === 'function') {
+            await Promise.resolve(lifecycle.shutdown('startup'))
+        } else {
+            await attemptCleanup(() => closeServer(server))
+            await attemptCleanup(() => runtime?.close?.())
+        }
+        await disposeLifecycle()
+    }
+
+    try {
+        await Promise.resolve(loadEnvironment())
+        const config = loadConfiguration(environment)
+        if (logger === null) {
+            logger = createStructuredLogger({ pod: environment.HOSTNAME || 'unknown' })
+        }
+        if (metrics === null) metrics = createMetrics()
+        if (health === null) {
+            health = createHealth({
+                getRuntimeSnapshot: () => runtime?.snapshot?.() ?? null,
             })
         }
-        processObject.once('SIGTERM', handleSignal)
-        processObject.once('SIGINT', handleSignal)
-        logger.info({ event: 'service_ready', browserReady: true })
-
-        return Object.freeze({
-            browserManager,
+        if (requestTracker === null) requestTracker = createTracker()
+        // One process without Redis: in-process admission bounded by
+        // BROWSER_LIMIT. The queue runtime is used whenever the queue is
+        // enabled (REDIS_HOST set, or QUEUE_ENABLED=true).
+        const runtimeOptions = {
             config,
+            browserRetryDelayMs: config.browser?.retryDelayMs,
             logger,
             metrics,
-            server,
-            service,
-            shutdown,
+        }
+        runtime = config.queue?.enabled === false
+            ? createLocal(runtimeOptions)
+            : createRuntime(runtimeOptions)
+        lifecycle = typeof installShutdown === 'function'
+            ? await Promise.resolve(installShutdown({
+                process: processObject,
+                getServer: () => (listenStarted ? serverRendezvous : null),
+                runtime,
+                health,
+                requestTracker,
+                graceMs: SHUTDOWN_GRACE_MS,
+                logger,
+                metrics,
+            }))
+            : null
+        if (isStartupInterrupted()) {
+            await stopInterruptedStartup()
+            return null
+        }
+        await runtime.start()
+        if (isStartupInterrupted()) {
+            await stopInterruptedStartup()
+            return null
+        }
+
+        const app = createApplication({
+            config,
+            producer: runtime.producer,
+            health,
+            metrics,
+            logger,
+            requestTracker,
         })
+        listenStarted = true
+        server = await listen(app, config.port)
+        publishServer(server)
+        if (isStartupInterrupted()) {
+            await stopInterruptedStartup()
+            return null
+        }
+        server.requestTimeout = REQUEST_TIMEOUT_MS
+        health?.setHttpStarted?.(true)
+
+        return {
+            app,
+            config,
+            health,
+            lifecycle,
+            logger,
+            metrics,
+            requestTracker,
+            runtime,
+            server,
+        }
     } catch (error) {
-        await Promise.allSettled([closeServer(server), browserManager.close()])
+        publishServer(server)
+        await attemptCleanup(() => health?.setHttpStarted?.(false))
+        if (typeof lifecycle?.shutdown === 'function') {
+            await attemptCleanup(() => lifecycle.shutdown('startup-failure'))
+        } else {
+            await attemptCleanup(() => closeServer(server))
+            await attemptCleanup(() => runtime?.close?.())
+        }
+        await disposeLifecycle()
         throw error
     }
 }
 
 if (require.main === module) {
-    void main().catch(error => {
-        const logger = createLogger()
-        logger.error({
-            event: 'startup_failed',
-            errorCode: error?.code || 'STARTUP_FAILED',
-            error,
-        })
-        // Exiting PID 1 lets Docker kill any Chromium process that a failed
-        // third-party launch did not return a handle for.
-        process.exit(1)
+    void main().catch(() => {
+        console.error('Application startup failed')
+        process.exitCode = 1
     })
 }
 
-module.exports = {
-    closeServer,
-    listen,
-    main,
-}
+module.exports = { main }

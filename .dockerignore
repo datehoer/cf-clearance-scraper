@@ -7,5 +7,22 @@ Dockerfile
 README.md
 .env
 .env.*
+workspace/
+.venv-browser/
+**/__pycache__/
+native/**/target/
+
+# Sandbox-only character devices mounted into the workspace by the agent runtime.
+.bash_profile
+.bashrc
+.profile
+.zprofile
+.zshrc
+.gitconfig
+.gitmodules
+.mcp.json
+.ripgreprc
+.idea
 .learnings
-tests
+.vscode
+.claude

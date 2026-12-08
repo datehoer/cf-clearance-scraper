@@ -12,8 +12,19 @@
     <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onloadTurnstileCallback" defer></script>
     <script>
         window.onloadTurnstileCallback = function () {
+            const widgetOptions = <turnstile-options>;
+            document.documentElement.setAttribute('data-turnstile-ready', 'true');
             turnstile.render('.turnstile', {
-                sitekey: '<site-key>',
+                ...widgetOptions,
+                'error-callback': function (errorCode) {
+                    if (typeof errorCode === 'string' && /^[0-9]{6}$/.test(errorCode) && errorCode.length === 6) {
+                        console.debug('turnstile:error:' + errorCode);
+                    }
+                    // Keep the SDK's default retry behavior after transient errors.
+                },
+                'timeout-callback': function () {
+                    console.debug('turnstile:timeout');
+                },
                 callback: function (token) {
                     var c = document.createElement('input');
                     c.type = 'hidden';

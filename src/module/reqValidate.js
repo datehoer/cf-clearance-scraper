@@ -6,51 +6,98 @@ addFormats(ajv)
 
 const schema = {
     "type": "object",
-    "maxProperties": 6,
     "properties": {
         "mode": {
             "type": "string",
             "enum": ["source", "turnstile-min", "turnstile-max", "waf-session"],
         },
+        "engine": {
+            "type": "string",
+            "enum": ["browser", "vm", "cfsolve"]
+        },
         "proxy": {
             "type": "object",
             "properties": {
-                "host": { "type": "string", "minLength": 1, "maxLength": 255 },
-                "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-                "username": { "type": "string", "maxLength": 512 },
-                "password": { "type": "string", "maxLength": 512 }
+                "host": { "type": "string" },
+                "port": { "type": "integer" },
+                "username": { "type": "string" },
+                "password": { "type": "string" }
             },
-            "required": ["host", "port"],
             "additionalProperties": false
         },
         "url": {
             "type": "string",
             "format": "uri",
-            "pattern": "^https?://",
-            "maxLength": 4096
         },
         "authToken": {
-            "type": "string",
-            "maxLength": 4096
+            "type": "string"
         },
         "clientKey": {
+            "type": "string"
+        },
+        "readyClass": {
             "type": "string",
-            "maxLength": 4096
+            "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$"
         },
         "siteKey": {
+            "type": "string"
+        },
+        "action": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 512
+            "maxLength": 32,
+            "pattern": "^[a-zA-Z0-9_-]+$"
         }
     },
     "required": ["mode", "url"],
     "allOf": [
         {
+            "if": { "required": ["readyClass"] },
+            "then": {
+                "properties": { "mode": { "const": "source" } },
+                "not": { "required": ["engine"] }
+            }
+        },
+        {
+            "if": { "required": ["action"] },
+            "then": { "properties": { "mode": { "const": "turnstile-min" } } }
+        },
+        {
             "if": {
-                "properties": { "mode": { "const": "turnstile-min" } },
-                "required": ["mode"]
+                "required": ["engine"],
+                "properties": { "engine": { "enum": ["browser", "vm"] } }
             },
-            "then": { "required": ["siteKey"] }
+            "then": { "properties": { "mode": { "const": "waf-session" } } }
+        },
+        {
+            "if": {
+                "required": ["engine"],
+                "properties": { "engine": { "const": "cfsolve" } }
+            },
+            "then": {
+                "properties": {
+                    "mode": { "const": "source" },
+                    "url": { "type": "string", "pattern": "^[Hh][Tt][Tt][Pp][Ss]://[^/?#@]+(?:[/?#]|$)" },
+                    "proxy": {
+                        "type": "object",
+                        "required": ["host", "port"],
+                        "properties": {
+                            "host": { "type": "string", "minLength": 1 },
+                            "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+                        }
+                    }
+                }
+            }
+        },
+        {
+            "if": {
+                "required": ["mode", "engine"],
+                "properties": {
+                    "mode": { "const": "waf-session" },
+                    "engine": { "const": "vm" }
+                }
+            },
+            "then": { "not": { "required": ["proxy"] } }
         }
     ],
     "additionalProperties": false
@@ -69,11 +116,9 @@ const schema = {
 // }
 
 
-const validateRequest = ajv.compile(schema)
-
 function validate(data) {
-    const valid = validateRequest(data)
-    if (!valid) return validateRequest.errors
+    const valid = ajv.validate(schema, data)
+    if (!valid) return ajv.errors
     else return true
 }
 

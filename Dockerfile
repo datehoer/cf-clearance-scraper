@@ -1,12 +1,29 @@
+FROM rust:1.98.0-trixie AS cfsolve-builder
+
+RUN timeout 180s apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update && \
+    timeout 300s apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y --no-install-recommends \
+      cmake clang libclang-dev pkg-config python3 && rm -rf /var/lib/apt/lists/*
+ENV CARGO_HTTP_TIMEOUT=30 CARGO_NET_RETRY=1
+WORKDIR /build
+COPY native/cfsolve-runner/ ./
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/build/target \
+    timeout 1200s cargo build --release --locked -j 2 && \
+    timeout 180s cargo test --release --locked -j 2 && \
+    timeout 60s cargo metadata --locked --offline --format-version 1 --filter-platform x86_64-unknown-linux-gnu > /tmp/cfsolve-metadata.json && \
+    mkdir -p /out && cp target/release/cfsolve-source /out/ && \
+    python3 package-assets.py /tmp/cfsolve-metadata.json /out
+
 FROM node:20-trixie
 
-# clark-browser (stealth Chromium) needs GLIBC >= 2.38, which trixie provides.
-# System deps mirror clark-browser's own runtime image.
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Native dependencies for Camoufox Firefox and its Python launch configuration.
+RUN timeout 180s apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update && timeout 300s apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y --no-install-recommends \
     ca-certificates \
     curl \
     tini \
     xvfb \
+    python3 python3-venv \
     libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 \
     libdbus-1-3 libdrm2 libxkbcommon0 libatspi2.0-0 libxcomposite1 \
     libxdamage1 libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 \
@@ -14,33 +31,51 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxcb1 libxext6 libxshmfence1 \
     libglib2.0-0 libgtk-3-0 libpangocairo-1.0-0 libcairo-gobject2 \
     libgdk-pixbuf-2.0-0 libxss1 libxtst6 fonts-liberation \
+    libdbus-glib-1-2 libxt6 libpci3 libxrender1 libxcursor1 libxi6 libxcb-shm0 libegl1 libgl1 \
     fonts-noto-color-emoji fonts-unifont fonts-freefont-ttf \
     && rm -rf /var/lib/apt/lists/*
 
-# Download and verify the clark-browser stealth Chromium binary.
-ENV CLARK_VERSION=chromium-v148.0.7778.96-stealth5 \
-    CLARK_SHA256=30cca952d11d94ca3424ac184b100c88ba686bfb87f2aaf4668ac5767562bd67 \
-    CLARK_DIR=/opt/clark-browser
+# Keep the browser and driver identical to the live replay candidate.
+ENV CAMOUFOX_VERSION=156.0.1-beta.36 \
+    CAMOUFOX_SHA256=72637885ee67c93466ad377831c647192f8f08fb5c6fd9279de1320b49dd2b53 \
+    CAMOUFOX_PYTHON=/opt/camoufox/bin/python \
+    CAMOUFOX_EXECUTABLE=/opt/camoufox-browser/camoufox-bin \
+    NODE_OPTIONS=--max-old-space-size=384
 
-RUN mkdir -p "$CLARK_DIR" && \
-    curl -fsSL -o /tmp/clark-browser.tar.gz \
-      "https://github.com/clark-labs-inc/clark-browser/releases/download/${CLARK_VERSION}/clark-browser-linux-x64.tar.gz" && \
-    echo "${CLARK_SHA256}  /tmp/clark-browser.tar.gz" | sha256sum -c - && \
-    tar -xzf /tmp/clark-browser.tar.gz -C "$CLARK_DIR" && \
-    chmod +x "$CLARK_DIR/chrome" "$CLARK_DIR/headless_shell" && \
-    rm /tmp/clark-browser.tar.gz
+COPY requirements-browser.txt /tmp/requirements-browser.txt
+RUN python3 -m venv /opt/camoufox && \
+    timeout 300s "$CAMOUFOX_PYTHON" -m pip install --no-cache-dir --timeout 30 --retries 1 \
+      --only-binary=:all: -r /tmp/requirements-browser.txt && \
+    rm /tmp/requirements-browser.txt
 
-ENV CHROME_BIN=/opt/clark-browser/chrome
-ENV CHROME_PATH=/opt/clark-browser/chrome
+RUN mkdir -p /opt/camoufox-browser && \
+    curl --connect-timeout 10 --max-time 300 -fsSL -o /tmp/camoufox.zip \
+      "https://github.com/daijro/camoufox/releases/download/v${CAMOUFOX_VERSION}/camoufox-${CAMOUFOX_VERSION}-lin.x86_64.zip" && \
+    echo "${CAMOUFOX_SHA256}  /tmp/camoufox.zip" | sha256sum -c - && \
+    "$CAMOUFOX_PYTHON" -m zipfile -e /tmp/camoufox.zip /opt/camoufox-browser && \
+    chmod -R 755 /opt/camoufox-browser && \
+    rm /tmp/camoufox.zip
+
+# Seed Camoufox's pinned fingerprint model for the non-root runtime user.
+# Validate members before the package helper stamps them, preventing a runtime fetch.
+RUN curl --connect-timeout 10 --max-time 60 -fsSL -o /tmp/fpgen-model.zip \
+      https://github.com/scrapfly/fingerprint-generator/releases/download/model-2/2026/model-release.zip && \
+    echo "6530b8322cdaa4ec042921c8d9a0369a0e6e0269ba636c01a7203e4a2f109936  /tmp/fpgen-model.zip" | sha256sum -c - && \
+    "$CAMOUFOX_PYTHON" -c "from zipfile import ZipFile; from camoufox.fpgen_model import fpgen_data_dir, is_pinned, ensure_fpgen_model; ZipFile('/tmp/fpgen-model.zip').extractall(fpgen_data_dir()); assert is_pinned(), 'Fingerprint model differs from the Camoufox pin'; ensure_fpgen_model()" && \
+    rm /tmp/fpgen-model.zip
 
 WORKDIR /app
 
 COPY package*.json ./
 
-RUN npm ci --omit=dev
+RUN timeout 300s npm ci --fetch-timeout=60000 --fetch-retries=1
 COPY . .
+COPY --from=cfsolve-builder /out/ /opt/cfsolve/
 
-RUN chmod 755 /app/docker-entrypoint.sh
+# A restrictive host umask can leave the build context unreadable for USER node.
+RUN chmod -R a+rX /app /opt/cfsolve \
+    && chmod 755 /app/docker-entrypoint.sh \
+    && install -d -m 1777 /tmp/.X11-unix
 
 USER node
 
