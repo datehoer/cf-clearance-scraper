@@ -253,7 +253,7 @@ dependencies = [
 [[package]]
 name = "btls-sys"
 version = "0.5.6"
-source = "git+https://github.com/chris124567/cfsolve?rev=19efa31656328528457376ae0895a61164b22da0#19efa31656328528457376ae0895a61164b22da0"
+source = "git+https://github.com/chris124567/cfsolve?rev=bf03ab6d8493a7c5fdfce5b713f2f1c5ae2f872a#bf03ab6d8493a7c5fdfce5b713f2f1c5ae2f872a"
 dependencies = [
  "bindgen",
  "cc",
@@ -319,7 +319,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "cfsolve"
 version = "0.1.0"
-source = "git+https://github.com/chris124567/cfsolve?rev=19efa31656328528457376ae0895a61164b22da0#19efa31656328528457376ae0895a61164b22da0"
+source = "git+https://github.com/chris124567/cfsolve?rev=bf03ab6d8493a7c5fdfce5b713f2f1c5ae2f872a#bf03ab6d8493a7c5fdfce5b713f2f1c5ae2f872a"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -921,7 +921,7 @@ dependencies = [
 [[package]]
 name = "http2"
 version = "0.5.20"
-source = "git+https://github.com/chris124567/cfsolve?rev=19efa31656328528457376ae0895a61164b22da0#19efa31656328528457376ae0895a61164b22da0"
+source = "git+https://github.com/chris124567/cfsolve?rev=bf03ab6d8493a7c5fdfce5b713f2f1c5ae2f872a#bf03ab6d8493a7c5fdfce5b713f2f1c5ae2f872a"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -3091,7 +3091,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 [[package]]
 name = "wreq"
 version = "0.16.1"
-source = "git+https://github.com/chris124567/cfsolve?rev=19efa31656328528457376ae0895a61164b22da0#19efa31656328528457376ae0895a61164b22da0"
+source = "git+https://github.com/chris124567/cfsolve?rev=bf03ab6d8493a7c5fdfce5b713f2f1c5ae2f872a#bf03ab6d8493a7c5fdfce5b713f2f1c5ae2f872a"
 dependencies = [
  "btls",
  "btls-sys",
