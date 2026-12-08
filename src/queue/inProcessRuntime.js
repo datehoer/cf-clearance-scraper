@@ -7,6 +7,7 @@
 // cfsolve jobs keep their own bounded slots instead of taking a browser slot.
 
 const getSource = require('../endpoints/getSource')
+const awsWafVmSession = require('../endpoints/awsWafVmSession')
 const cfsolveSource = require('../endpoints/cfsolveSource')
 const solveTurnstileMin = require('../endpoints/solveTurnstile.min')
 const solveTurnstileMax = require('../endpoints/solveTurnstile.max')
@@ -17,6 +18,7 @@ const { createJobExecutor } = require('../module/jobExecutor')
 
 const DEFAULT_ENDPOINTS = Object.freeze({
     getSource,
+    awsWafVmSession,
     cfsolveSource,
     solveTurnstileMin,
     solveTurnstileMax,
@@ -78,6 +80,16 @@ function createLocalRuntime({
         maxWaiting: config.queue?.maxWaiting,
         requestTimeoutMs: sourceDeadlineMs,
     })
+    const vmRunner = createBoundedJobRunner({
+        execute: (data, { signal, requestId, timeoutMs }) => executor.execute(data, {
+            signal,
+            requestId,
+            requestTimeoutMs: timeoutMs,
+        }),
+        concurrency: config.queue?.vmWorkerConcurrency ?? 2,
+        maxWaiting: config.queue?.maxWaiting,
+        requestTimeoutMs: config.browserTimeoutMs,
+    })
     const cfsolveProducer = createCfsolveProducer({
         nativeProducer: cfsolveRunner,
         browserProducer: { submit },
@@ -89,6 +101,9 @@ function createLocalRuntime({
         submit(data, options) {
             if (data?.mode === 'source' && data?.engine === 'cfsolve') {
                 return cfsolveProducer.submit(data, options)
+            }
+            if (data?.mode === 'waf-session' && data?.engine === 'vm') {
+                return vmRunner.submit(data, options)
             }
             return submit(data, options)
         },

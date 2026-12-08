@@ -32,9 +32,22 @@ const CFSOLVE_SOURCE_DISPATCH = Object.freeze({
     formatResult: result => ({ ...result, engine_used: 'cfsolve' }),
 })
 
+// The AWS WAF engine solves the challenge in a short-lived child process, so it
+// needs neither the browser nor browser readiness.
+const AWS_WAF_VM_DISPATCH = Object.freeze({
+    endpoint: 'awsWafVmSession',
+    requiresBrowser: false,
+    formatResult: ({ cookies, headers }) => ({
+        cookies, headers, engine_used: 'vm', code: 200,
+    }),
+})
+
 function resolveDispatch(jobData) {
     if (jobData?.mode === 'source' && jobData?.engine === 'cfsolve') {
         return CFSOLVE_SOURCE_DISPATCH
+    }
+    if (jobData?.mode === 'waf-session' && jobData?.engine === 'vm') {
+        return AWS_WAF_VM_DISPATCH
     }
     const mode = jobData?.mode
     return typeof mode === 'string' && Object.hasOwn(MODE_DISPATCH, mode)

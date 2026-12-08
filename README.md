@@ -112,6 +112,7 @@ docker compose --profile queue up -d
 | `MAX_RESULT_BYTES` | No | `10485760` | Maximum uncompressed result size. |
 | `REDIS_MEMORY_REJECT_PERCENT` | No | `85` | Reject new work above this Redis memory usage. |
 | `CFSOLVE_WORKER_CONCURRENCY` | No | `1` | Concurrent native cfsolve source jobs per process, separate from browser and queue capacity. |
+| `VM_WORKER_CONCURRENCY` | No | `2` | Concurrent AWS WAF VM solver processes per process, separate from browser and cfsolve capacity. |
 | `SOURCE_REQUEST_DEADLINE_MS` | No | `150000` | Upper bound for one native cfsolve attempt plus its browser recovery; the effective deadline is `min(this, REQUEST_DEADLINE_MS)`. |
 | `CFSOLVE_BIN` | No | `/opt/cfsolve/cfsolve-source` | Absolute path of the native runner. Override for local builds. |
 | `CFSOLVE_PROFILE` | No | `/opt/cfsolve/profiles/safari-26-ios.json` | Absolute path of the pinned solver profile; its answer files must stay beside it. |
@@ -168,6 +169,26 @@ The image builds the pinned runner (`native/cfsolve-runner`, `cargo build
 `native/cfsolve-runner/rust-toolchain.toml` plus CMake, a C/C++ compiler,
 libclang, and Git; point `CFSOLVE_BIN` and `CFSOLVE_PROFILE` at the built
 artifacts afterwards.
+
+### AWS WAF VM engine (optional)
+
+`{"mode":"waf-session","engine":"vm","url":"https://example.com/api/verify"}`
+solves an AWS WAF JavaScript challenge without a browser. The challenge script
+is decoded and executed in a short-lived child process with a 96 MiB V8 heap
+and a 60-second deadline, and the call returns `cookies` and `headers` with
+`engine_used: "vm"`.
+
+- No browser state is involved: the engine stays available while the browser is
+  starting, reconnecting, or recycling.
+- `proxy` is rejected (`400`) instead of being silently ignored, because the
+  solver uses a direct connection.
+- Both inline challenge inputs and SDK `/inputs?client=browser` responses are
+  accepted, including first-round challenges without an HMAC.
+- Failures return `errorCode: "AWS_WAF_VM_FAILED"` with a service-authored
+  message (for example `AWS WAF signal identifier was not found`). Child output,
+  response bodies, URLs, and cookies never appear in public errors or logs.
+- `VM_WORKER_CONCURRENCY` (default `2`) bounds concurrent native solves, with a
+  separate admission queue from browser and cfsolve work.
 
 ## API Overview
 

@@ -14,7 +14,7 @@ const schema = {
         },
         "engine": {
             "type": "string",
-            "enum": ["browser", "cfsolve"],
+            "enum": ["browser", "cfsolve", "vm"],
         },
         "proxy": {
             "type": "object",
@@ -55,6 +55,18 @@ const schema = {
                 "required": ["mode"]
             },
             "then": { "required": ["siteKey"] }
+        },
+        {
+            // The VM engine only solves AWS WAF sessions and rejects a proxy
+            // instead of silently ignoring it.
+            "if": {
+                "required": ["engine"],
+                "properties": { "engine": { "const": "vm" } }
+            },
+            "then": {
+                "properties": { "mode": { "const": "waf-session" } },
+                "not": { "required": ["proxy"] }
+            }
         },
         {
             // A native source request must be HTTPS without inline credentials:

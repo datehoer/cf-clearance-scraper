@@ -135,6 +135,9 @@ function loadConfig(env = process.env) {
             // Native cfsolve jobs run in bounded worker-local slots, separate
             // from browser (BullMQ) capacity.
             cfsolveWorkerConcurrency: integer(env, 'CFSOLVE_WORKER_CONCURRENCY', 1, { max: 100 }),
+            // AWS WAF VM jobs run in a bounded child process, separate from
+            // browser and cfsolve capacity.
+            vmWorkerConcurrency: integer(env, 'VM_WORKER_CONCURRENCY', 2, { max: 100 }),
         }),
         redis: Object.freeze({
             host: queueEnabled ? String(env.REDIS_HOST).trim() : null,

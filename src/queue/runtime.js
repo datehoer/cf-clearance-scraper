@@ -7,6 +7,7 @@ const {
 const { connect: defaultConnect } = require('../module/connectBrowser')
 
 const getSource = require('../endpoints/getSource')
+const awsWafVmSession = require('../endpoints/awsWafVmSession')
 const cfsolveSource = require('../endpoints/cfsolveSource')
 const solveTurnstileMin = require('../endpoints/solveTurnstile.min')
 const solveTurnstileMax = require('../endpoints/solveTurnstile.max')
@@ -41,6 +42,7 @@ const SAFE_HEALTH_FIELDS = Object.freeze([
 
 const defaultEndpoints = Object.freeze({
     getSource,
+    awsWafVmSession,
     cfsolveSource,
     solveTurnstileMin,
     solveTurnstileMax,
@@ -248,6 +250,18 @@ function assembleRuntimeComponents({
         maxWaiting: config.queue?.maxWaiting,
         requestTimeoutMs: sourceDeadlineMs,
     })
+    // AWS WAF VM jobs are short-lived child processes: bounded like cfsolve but
+    // with their own slots, so a busy token queue cannot starve them.
+    const vmRunner = factories.createBoundedJobRunner({
+        execute: (data, { signal, requestId, timeoutMs }) => executor.execute(data, {
+            signal,
+            requestId,
+            requestTimeoutMs: timeoutMs,
+        }),
+        concurrency: config.queue.vmWorkerConcurrency ?? 2,
+        maxWaiting: config.queue.maxWaiting,
+        requestTimeoutMs: config.timeouts.browserMs,
+    })
     const cfsolveProducer = factories.createCfsolveProducer({
         nativeProducer: cfsolveRunner,
         browserProducer,
@@ -259,6 +273,9 @@ function assembleRuntimeComponents({
         submit(data, options) {
             if (data?.mode === 'source' && data?.engine === 'cfsolve') {
                 return cfsolveProducer.submit(data, options)
+            }
+            if (data?.mode === 'waf-session' && data?.engine === 'vm') {
+                return vmRunner.submit(data, options)
             }
             return browserProducer.submit(data, options)
         },

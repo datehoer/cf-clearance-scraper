@@ -217,3 +217,31 @@ test('falls back to the browser source path once when the native engine fails', 
         else process.env.CFSOLVE_BIN = previousBin
     }
 })
+
+test('routes the AWS WAF VM engine through its own slots without a browser', async () => {
+    const endpoints = {
+        ...DEFAULT_ENDPOINTS,
+        awsWafVmSession: jest.fn(async () => ({
+            cookies: [{ name: 'aws-waf-token', value: 'token' }],
+            headers: { 'user-agent': 'fixture' },
+        })),
+    }
+    const browserManager = makeBrowserManager({
+        getBrowser: jest.fn(() => { throw new Error('browser must not be used') }),
+    })
+    const runtime = createLocalRuntime({
+        config: makeConfig({ queue: { maxWaiting: 4, vmWorkerConcurrency: 1 } }),
+        browserManager,
+        endpoints,
+    })
+
+    const result = await runtime.producer.submit({
+        mode: 'waf-session',
+        engine: 'vm',
+        url: 'https://example.test/api/verify',
+    })
+
+    expect(result).toMatchObject({ engine_used: 'vm', code: 200 })
+    expect(endpoints.awsWafVmSession).toHaveBeenCalledTimes(1)
+    expect(browserManager.getBrowser).not.toHaveBeenCalled()
+})
