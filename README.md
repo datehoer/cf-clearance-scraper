@@ -92,6 +92,15 @@ The queue is **opt-in**: leave `REDIS_HOST` empty to keep the previous
 behaviour. When it is set, `QUEUE_ENCRYPTION_KEY` is required and every replica
 must share it.
 
+Two queues share one fair dispatcher: `<QUEUE_NAME>` carries token jobs (kept
+under the original name so jobs queued by older pods still drain) and
+`<QUEUE_NAME>-source` carries `mode:"source"` jobs. A single dispatcher claims
+from whichever group is below quota, alternating while both are, so a fast
+succeeding token backlog cannot starve source work and a source job never holds
+a worker slot while waiting. Source jobs get the tighter of
+`SOURCE_REQUEST_DEADLINE_MS` and `REQUEST_DEADLINE_MS` and a single queued
+attempt, because callers already retry them.
+
 ```bash
 export QUEUE_ENCRYPTION_KEY="$(openssl rand -base64 32)"
 docker compose --profile queue up -d
@@ -104,8 +113,10 @@ docker compose --profile queue up -d
 | `QUEUE_ENCRYPTION_KEY` | Yes | unset | Base64 of exactly 32 bytes; encrypts job payloads and results. |
 | `QUEUE_PREFIX` / `QUEUE_NAME` | No | `cfcs` / `cf-clearance-scraper-v1` | BullMQ key prefix and queue name. |
 | `WORKER_CONCURRENCY` | No | `6` | Jobs a single worker executes at once. |
-| `QUEUE_MAX_WAITING` | No | `100` | Maximum queued jobs before new submissions get `429`. |
+| `SOURCE_RESERVED_SLOTS` | No | `1` (0 with a single worker) | Slots kept free for `mode:"source"` jobs so a token backlog cannot starve them. |
+| `QUEUE_MAX_WAITING` | No | `100` | Maximum queued jobs (both queues combined) before new submissions get `429`. |
 | `QUEUE_WAIT_TIMEOUT_MS` | No | `110000` | Maximum time a request may wait in the queue. |
+| `SOURCE_QUEUE_WAIT_TIMEOUT_MS` | No | `10000` | Tighter queue wait for source jobs; callers retry them themselves. |
 | `REQUEST_DEADLINE_MS` | No | `175000` | End-to-end deadline for a queued request. |
 | `JOB_ATTEMPTS` / `JOB_BACKOFF_MS` | No | `2` / `1000` | Attempts and exponential backoff for retryable failures. |
 | `RESULT_TTL_SECONDS` | No | `60` | How long a finished result stays in Redis. |

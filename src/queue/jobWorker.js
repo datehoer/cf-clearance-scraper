@@ -88,7 +88,7 @@ function createJobProcessor({
             : undefined
     }
 
-    return async function processJob(job) {
+    return async function processJob(job, { signal } = {}) {
         const deadlineAt = job?.data?.deadlineAt
         let deadlineTimer = null
         let cancelTimer = null
@@ -222,6 +222,14 @@ function createJobProcessor({
             Math.max(0, deadlineAt - clock.now()),
         )
 
+        // The fair dispatcher aborts this signal when the lease is lost or the
+        // worker is draining, so a cancelled job stops its browser work.
+        const abortFromLease = () => stopWith(
+            signal?.reason instanceof Error ? signal.reason : cancellationError(),
+        )
+        signal?.addEventListener('abort', abortFromLease, { once: true })
+        if (signal?.aborted) abortFromLease()
+
         try {
             let decodedData
             try {
@@ -315,6 +323,7 @@ function createJobProcessor({
         } finally {
             stopCancellationPolling()
             if (deadlineTimer !== null) clearTimeout(deadlineTimer)
+            signal?.removeEventListener('abort', abortFromLease)
             if (cancelPollPromise !== null) cancelPollPromise.catch(() => {})
             if (executionMs === undefined && executionStartedAt !== null) {
                 executionMs = observedDuration(executionStartedAt)

@@ -58,6 +58,7 @@ function withoutRequestCredentials(data) {
 function createJobProducer({
     queue,
     queueEvents,
+    getWaitingCount = () => queue.getWaitingCount(),
     redis,
     redisHealth,
     codec,
@@ -66,6 +67,8 @@ function createJobProducer({
     maxWaiting,
     queueWaitTimeoutMs,
     requestDeadlineMs,
+    sourceRequestDeadlineMs = 80000,
+    sourceQueueWaitTimeoutMs = 10000,
     attempts,
     backoffMs,
     clock = { now: Date.now },
@@ -93,8 +96,21 @@ function createJobProducer({
         }
         if (!accepting) throw publicError('REDIS_UNAVAILABLE')
 
+        if (requestTimeoutMs !== undefined
+            && (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs <= 0)) {
+            throw new TypeError('requestTimeoutMs must be a positive safe integer')
+        }
+
         const createdAt = clock.now()
-        const deadlineAt = createdAt + limitRequestTimeout(requestDeadlineMs, requestTimeoutMs)
+        // Source jobs get the tighter of the two deadlines; the persisted value
+        // bounds admission, every retry, and the worker.
+        const configuredDeadlineMs = data?.mode === 'source'
+            ? Math.min(limitRequestTimeout(requestDeadlineMs, undefined), sourceRequestDeadlineMs)
+            : limitRequestTimeout(requestDeadlineMs, undefined)
+        const deadlineAt = createdAt + Math.min(
+            configuredDeadlineMs,
+            requestTimeoutMs ?? configuredDeadlineMs,
+        )
         let abortHandler = null
         let deadlineTimer = null
         let queueTimer = null
@@ -209,7 +225,9 @@ function createJobProducer({
         }
 
         function scheduleQueueWaitInspection() {
-            const queueWaitAt = createdAt + queueWaitTimeoutMs
+            const queueWaitAt = createdAt + (data?.mode === 'source'
+                ? Math.min(queueWaitTimeoutMs, sourceQueueWaitTimeoutMs)
+                : queueWaitTimeoutMs)
             queueTimer = setTimeout(() => {
                 queueTimer = null
                 const inspection = inspectQueueWait(job)
@@ -244,7 +262,7 @@ function createJobProducer({
             if (signal?.aborted) claimTerminal(publicError('REQUEST_ABORTED'))
 
             const waitingCount = await bounded(
-                () => queue.getWaitingCount(),
+                () => getWaitingCount(),
                 () => publicError('REDIS_UNAVAILABLE'),
             )
             if (waitingCount >= maxWaiting) throw publicError('QUEUE_FULL')
@@ -266,7 +284,9 @@ function createJobProducer({
                 },
                 {
                     jobId: requestId,
-                    attempts,
+                    // Source callers retry themselves; do not spend their
+                    // remaining budget on another full browser attempt.
+                    attempts: data?.mode === 'source' ? 1 : attempts,
                     backoff: { type: 'exponential', delay: backoffMs },
                     removeOnComplete: { age: 300, count: 1000 },
                     removeOnFail: { age: 86400, count: 10000 },

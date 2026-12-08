@@ -90,6 +90,14 @@ function loadConfig(env = process.env) {
     // Upper bound for one native cfsolve source attempt, including browser
     // fallback arbitration. The effective deadline is min(source, request).
     const sourceRequestMs = integer(env, 'SOURCE_REQUEST_DEADLINE_MS', 150000, { max: 600000 })
+    // Source jobs wait less than token jobs: they are retried by callers.
+    const sourceQueueWaitMs = integer(env, 'SOURCE_QUEUE_WAIT_TIMEOUT_MS', 10000, { max: 600000 })
+    const workerConcurrency = integer(env, 'WORKER_CONCURRENCY', QUEUE_DEFAULTS.workerConcurrency, { max: 100 })
+    const sourceReservedSlots = integer(env, 'SOURCE_RESERVED_SLOTS',
+        workerConcurrency === 1 ? 0 : 1, {
+            min: workerConcurrency === 1 ? 0 : 1,
+            max: Math.max(0, workerConcurrency - 1),
+        })
     if (queueEnabled && queueWaitMs + browserMs >= requestMs) {
         throw new Error(
             'QUEUE_WAIT_TIMEOUT_MS + BROWSER_TIMEOUT_MS must be less than REQUEST_DEADLINE_MS',
@@ -128,7 +136,10 @@ function loadConfig(env = process.env) {
             enabled: queueEnabled,
             prefix: env.QUEUE_PREFIX || QUEUE_DEFAULTS.prefix,
             name: queueName,
-            workerConcurrency: integer(env, 'WORKER_CONCURRENCY', QUEUE_DEFAULTS.workerConcurrency, { max: 100 }),
+            workerConcurrency,
+            // Source (job-board) jobs keep at least one slot so a token backlog
+            // cannot starve them. With a single worker no slot can be reserved.
+            sourceReservedSlots,
             maxWaiting: integer(env, 'QUEUE_MAX_WAITING', QUEUE_DEFAULTS.maxWaiting, { min: 0 }),
             attempts: integer(env, 'JOB_ATTEMPTS', QUEUE_DEFAULTS.attempts, { max: 10 }),
             backoffMs: integer(env, 'JOB_BACKOFF_MS', QUEUE_DEFAULTS.backoffMs, { min: 0, max: 60000 }),
@@ -150,6 +161,7 @@ function loadConfig(env = process.env) {
             browserMs,
             requestMs,
             sourceRequestMs,
+            sourceQueueWaitMs,
         }),
         result: Object.freeze({
             ttlSeconds: integer(env, 'RESULT_TTL_SECONDS', QUEUE_DEFAULTS.resultTtlSeconds, { max: 3600 }),

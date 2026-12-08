@@ -122,6 +122,30 @@ function createHarness({ connected = true, accepting = true } = {}) {
         }
     }
 
+    // The fair dispatcher replaces the single BullMQ Worker: it owns both queue
+    // groups and exposes the same lifecycle surface.
+    const fairWorker = new (class extends EventEmitter {
+        constructor() {
+            super()
+            this.loop = deferred()
+            this.run = jest.fn(() => {
+                calls.push('worker.run')
+                return this.loop.promise
+            })
+            this.waitUntilReady = jest.fn(async () => {
+                calls.push('worker.waitUntilReady')
+            })
+            this.pause = jest.fn(async immediate => {
+                calls.push(`worker.pause:${immediate}`)
+            })
+            this.close = jest.fn(async () => {
+                calls.push('worker.close')
+                this.loop.resolve()
+            })
+            workerInstances.push(this)
+        }
+    })()
+
     const codec = { name: 'codec' }
     const resultStore = { name: 'resultStore' }
     const executor = { name: 'executor' }
@@ -163,6 +187,7 @@ function createHarness({ connected = true, accepting = true } = {}) {
         createJobExecutor: jest.fn(() => executor),
         createJobProcessor: jest.fn(() => processor),
         createJobProducer: jest.fn(() => producer),
+        createFairWorker: jest.fn(() => fairWorker),
     }
 
     return {
@@ -175,6 +200,7 @@ function createHarness({ connected = true, accepting = true } = {}) {
         queueInstances,
         queueEventsInstances,
         workerInstances,
+        fairWorker,
         factories,
         codec,
         resultStore,
@@ -279,16 +305,16 @@ test('assembles isolated Redis clients, BullMQ components, and module factories 
             autorun: false,
         },
     })
-    expect(harness.workerInstances[0]).toMatchObject({
-        name: config.queue.name,
-        processor: harness.processor,
-        options: {
-            connection: harness.redisInstances[1],
-            prefix: config.queue.prefix,
-            concurrency: config.queue.workerConcurrency,
-            autorun: false,
-        },
-    })
+    // Both queue groups are created; the fair dispatcher owns their workers.
+    expect(harness.queueInstances.map(queue => queue.name)).toEqual([
+        config.queue.name,
+        `${config.queue.name}-source`,
+    ])
+    expect(harness.queueEventsInstances.map(events => events.name)).toEqual([
+        config.queue.name,
+        `${config.queue.name}-source`,
+    ])
+    expect(harness.fairWorker).toBeDefined()
     expect(harness.queueInstances[0].getMaxListeners()).toBe(config.queue.maxWaiting * 2)
     expect(harness.queueEventsInstances[0].getMaxListeners()).toBe(EventEmitter.defaultMaxListeners)
     expect(harness.workerInstances[0].getMaxListeners()).toBe(EventEmitter.defaultMaxListeners)
@@ -335,7 +361,13 @@ test('assembles isolated Redis clients, BullMQ components, and module factories 
         metrics,
         logger,
     })
-    expect(harness.factories.createJobProducer).toHaveBeenCalledWith({
+    expect(harness.factories.createFairWorker).toHaveBeenCalledWith(expect.objectContaining({
+        names: { token: config.queue.name, source: `${config.queue.name}-source` },
+        concurrency: config.queue.workerConcurrency,
+        sourceReservedSlots: config.queue.sourceReservedSlots,
+    }))
+    expect(harness.factories.createJobProducer).toHaveBeenCalledTimes(2)
+    expect(harness.factories.createJobProducer).toHaveBeenNthCalledWith(1, expect.objectContaining({
         queue: harness.queueInstances[0],
         queueEvents: harness.queueEventsInstances[0],
         redis: harness.redisInstances[0],
@@ -350,7 +382,11 @@ test('assembles isolated Redis clients, BullMQ components, and module factories 
         backoffMs: config.queue.backoffMs,
         clock,
         logger,
-    })
+    }))
+    expect(harness.factories.createJobProducer).toHaveBeenNthCalledWith(2, expect.objectContaining({
+        queue: harness.queueInstances[1],
+        queueEvents: harness.queueEventsInstances[1],
+    }))
     // The runtime exposes a routing facade: browser modes delegate to the
     // distributed producer, while the native engine keeps its own slots.
     expect(runtime.producer).not.toBe(harness.producer)
@@ -400,9 +436,10 @@ test('binds scrape-time queue gauges and records stalled and Redis events safely
     })
 
     const collector = metrics.bindCollector.mock.calls[0][0]
+    // Admission is shared, so the gauges aggregate both queues.
     await expect(collector()).resolves.toEqual({
-        waitingJobs: 3,
-        delayedJobs: 2,
+        waitingJobs: 6,
+        delayedJobs: 4,
         oldestWaitSeconds: 1,
         browserReady: false,
         redisMemoryRatio: 0.125,
@@ -435,8 +472,11 @@ test('starts the browser, queue, QueueEvents, and Worker in readiness order', as
         'browser.start',
         'browser.ready',
         'queue.waitUntilReady',
+        'queue.waitUntilReady',
         'redisHealth.start',
         'queueEvents.run',
+        'queueEvents.run',
+        'queueEvents.waitUntilReady',
         'queueEvents.waitUntilReady',
         'worker.run',
         'worker.waitUntilReady',
@@ -463,6 +503,7 @@ test('waits for the producer Queue connection before the initial Redis health ch
     expect(harness.calls).toEqual([
         'browser.start',
         'browser.ready',
+        'queue.waitUntilReady',
         'queue.waitUntilReady',
     ])
 
@@ -506,8 +547,11 @@ test('rolls back a later startup failure, preserves it over cleanup errors, and 
         'browser.start',
         'browser.ready',
         'queue.waitUntilReady',
+        'queue.waitUntilReady',
         'redisHealth.start',
         'queueEvents.run',
+        'queueEvents.run',
+        'queueEvents.waitUntilReady',
         'queueEvents.waitUntilReady',
         'worker.run',
         'worker.waitUntilReady',
@@ -515,6 +559,8 @@ test('rolls back a later startup failure, preserves it over cleanup errors, and 
         'worker.close',
         'browser.close',
         'queueEvents.close',
+        'queueEvents.close',
+        'queue.close',
         'queue.close',
         'redisHealth.stop',
         'redis.0.quit',
@@ -645,11 +691,13 @@ test('closes every resource once in order and surfaces the first cleanup error',
     await expect(firstClose).rejects.toBe(firstError)
     await expect(secondClose).rejects.toBe(firstError)
 
-    expect(harness.calls.slice(8)).toEqual([
+    expect(harness.calls.slice(harness.calls.indexOf('worker.pause:true'))).toEqual([
         'worker.pause:true',
         'worker.close',
         'browser.close',
         'queueEvents.close',
+        'queueEvents.close',
+        'queue.close',
         'queue.close',
         'redisHealth.stop',
         'redis.0.quit',
@@ -742,4 +790,27 @@ test('returns the same promises for repeated start, pause, and close calls', asy
     expect(harness.queueInstances[0].close).toHaveBeenCalledTimes(1)
     expect(harness.redisInstances[0].quit).toHaveBeenCalledTimes(1)
     expect(harness.redisInstances[1].quit).toHaveBeenCalledTimes(1)
+})
+
+test('routes source jobs to the source queue and everything else to the token queue', async () => {
+    const harness = createHarness()
+    // Distinct producers per group so routing is observable.
+    const proxies = []
+    harness.factories.createJobProducer.mockImplementation(() => {
+        const proxy = { submit: jest.fn(async () => ({ code: 200 })) }
+        proxies.push(proxy)
+        return proxy
+    })
+    const runtime = buildRuntime(harness)
+
+    expect(proxies).toHaveLength(2)
+    const [tokenProducer, sourceProducer] = proxies
+
+    await runtime.producer.submit({ mode: 'source', url: 'https://example.test/' })
+    expect(sourceProducer.submit).toHaveBeenCalledTimes(1)
+    expect(tokenProducer.submit).not.toHaveBeenCalled()
+
+    await runtime.producer.submit({ mode: 'turnstile-min', url: 'https://example.test/' })
+    expect(tokenProducer.submit).toHaveBeenCalledTimes(1)
+    expect(sourceProducer.submit).toHaveBeenCalledTimes(1)
 })

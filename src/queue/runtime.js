@@ -15,6 +15,7 @@ const wafSession = require('../endpoints/wafSession')
 const { buildBrowserLaunchOptions } = require('../module/browserLaunchOptions')
 const { createBrowserManager } = require('../module/browserManager')
 const { createBoundedJobRunner } = require('../module/boundedJobRunner')
+const { createFairWorker } = require('./fairWorker')
 const { createCfsolveProducer } = require('../module/cfsolveProducer')
 const { createJobExecutor } = require('../module/jobExecutor')
 const { createJobProducer } = require('./jobProducer')
@@ -200,25 +201,45 @@ function assembleRuntimeComponents({
         metrics,
     })
 
-    const queue = new Queue(config.queue.name, {
-        connection: producerRedis,
-        prefix: config.queue.prefix,
-    })
-    configureProducerQueueMaxListeners(queue, config.queue.maxWaiting)
-    const queueEvents = new QueueEvents(config.queue.name, {
+    // Two queues with one fair dispatcher: source (job-board) work keeps
+    // reserved slots so a token backlog cannot starve it. The unsuffixed name
+    // stays the token queue so in-flight jobs from older pods still drain.
+    const names = { token: config.queue.name, source: `${config.queue.name}-source` }
+    const groups = Object.keys(names)
+    const queues = {}
+    const queueEvents = {}
+    for (const group of groups) {
+        queues[group] = new Queue(names[group], {
+            connection: producerRedis,
+            prefix: config.queue.prefix,
+        })
+        configureProducerQueueMaxListeners(queues[group], config.queue.maxWaiting)
+        queueEvents[group] = new QueueEvents(names[group], {
+            connection: workerRedis,
+            prefix: config.queue.prefix,
+            autorun: false,
+            blockingTimeout: 1000,
+        })
+    }
+    const worker = factories.createFairWorker({
+        Worker,
+        names,
         connection: workerRedis,
         prefix: config.queue.prefix,
-        autorun: false,
-    })
-    const worker = new Worker(config.queue.name, processor, {
-        connection: workerRedis,
-        prefix: config.queue.prefix,
-        concurrency: config.queue.workerConcurrency,
-        autorun: false,
-    })
-    const browserProducer = factories.createJobProducer({
-        queue,
+        processor,
         queueEvents,
+        concurrency: config.queue.workerConcurrency,
+        sourceReservedSlots: config.queue.sourceReservedSlots,
+    })
+    // Admission is shared across both queues, so waiting counts are summed.
+    const getWaitingCount = async () => {
+        const counts = await Promise.all(groups.map(group => queues[group].getWaitingCount()))
+        return counts.reduce((total, count) => total + count, 0)
+    }
+    const queueProducers = Object.fromEntries(groups.map(group => [group, factories.createJobProducer({
+        queue: queues[group],
+        queueEvents: queueEvents[group],
+        getWaitingCount,
         redis: producerRedis,
         redisHealth,
         codec,
@@ -226,12 +247,42 @@ function assembleRuntimeComponents({
         prefix: config.queue.prefix,
         maxWaiting: config.queue.maxWaiting,
         queueWaitTimeoutMs: config.timeouts.queueWaitMs,
+        sourceRequestDeadlineMs: config.timeouts.sourceRequestMs,
+        sourceQueueWaitTimeoutMs: config.timeouts.sourceQueueWaitMs,
         requestDeadlineMs: config.timeouts.requestMs,
         attempts: config.queue.attempts,
         backoffMs: config.queue.backoffMs,
         clock,
         logger,
-    })
+    })]))
+    const browserProducer = {
+        submit(data, options) {
+            const group = data?.mode === 'source' ? 'source' : 'token'
+            return queueProducers[group].submit(data, options)
+        },
+    }
+    // Lifecycle and metrics expect single components; aggregate the two queues.
+    const queueFacade = {
+        waitUntilReady: () => Promise.all(groups.map(group => queues[group].waitUntilReady())),
+        getWaitingCount,
+        getDelayedCount: () => Promise.all(groups.map(group => queues[group].getDelayedCount()))
+            .then(counts => counts.reduce((total, count) => total + count, 0)),
+        getWaiting: async (start = 0, end = 0) => {
+            const lists = await Promise.all(groups.map(group => queues[group].getWaiting(0, 0)))
+            const oldest = lists.filter(list => list.length > 0)
+                .map(list => list[0])
+                .sort((left, right) => Number(left.timestamp) - Number(right.timestamp))
+            return oldest.slice(start, end < 0 ? undefined : end + 1)
+        },
+        on: (...args) => groups.forEach(group => queues[group].on(...args)),
+        close: () => Promise.all(groups.map(group => queues[group].close())),
+    }
+    const queueEventsFacade = {
+        on: (...args) => groups.forEach(group => queueEvents[group].on(...args)),
+        run: () => Promise.all(groups.map(group => queueEvents[group].run())),
+        waitUntilReady: () => Promise.all(groups.map(group => queueEvents[group].waitUntilReady())),
+        close: () => Promise.all(groups.map(group => queueEvents[group].close())),
+    }
 
     // The native cfsolve engine runs in this process, outside BullMQ, and keeps
     // its own bounded slots. It only owns the source deadline; the browser
@@ -284,8 +335,9 @@ function assembleRuntimeComponents({
     return {
         producerRedis,
         workerRedis,
-        queue,
-        queueEvents,
+        queue: queueFacade,
+        queueEvents: queueEventsFacade,
+        queues,
         worker,
         producer,
         redisHealth,
@@ -611,6 +663,7 @@ function createQueueRuntime({
     createJobProducer: createJobProducerFactory = createJobProducer,
     createBoundedJobRunner: createBoundedJobRunnerFactory = createBoundedJobRunner,
     createCfsolveProducer: createCfsolveProducerFactory = createCfsolveProducer,
+    createFairWorker: createFairWorkerFactory = createFairWorker,
 } = {}) {
     const components = assembleRuntimeComponents({
         config,
@@ -636,6 +689,7 @@ function createQueueRuntime({
             createJobProducer: createJobProducerFactory,
             createBoundedJobRunner: createBoundedJobRunnerFactory,
             createCfsolveProducer: createCfsolveProducerFactory,
+            createFairWorker: createFairWorkerFactory,
         },
     })
     bindMetricsCollector({ metrics, clock, ...components })

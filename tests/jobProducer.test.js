@@ -73,6 +73,8 @@ function makeFixture(overrides = {}) {
         maxWaiting: 100,
         queueWaitTimeoutMs: 110000,
         requestDeadlineMs: 175000,
+        sourceRequestDeadlineMs: 175000,
+        sourceQueueWaitTimeoutMs: 110000,
         attempts: 2,
         backoffMs: 1000,
         clock,
@@ -242,7 +244,8 @@ test('adds one versioned encrypted job with the absolute deadline and retention 
         },
         {
             jobId: 'request-1',
-            attempts: 2,
+            // Source callers retry themselves, so the queued job gets one attempt.
+            attempts: 1,
             backoff: { type: 'exponential', delay: 1000 },
             removeOnComplete: { age: 300, count: 1000 },
             removeOnFail: { age: 86400, count: 10000 },
@@ -615,7 +618,7 @@ test('cancels an active job at the absolute request deadline without deleting it
 
 test('removes a waiting-like job when the absolute deadline wins', async () => {
     const fixture = makeFixture({
-        dependencies: { queueWaitTimeoutMs: 200000 },
+        dependencies: { queueWaitTimeoutMs: 200000, sourceQueueWaitTimeoutMs: 200000 },
     })
     const submitted = track(fixture.submit({ mode: 'source' }))
     await flushPromises()
@@ -1017,4 +1020,29 @@ test('observes a late cancellation write rejection after returning the primary a
     cancellationWrite.reject(new Error('redis://user:secret@redis.internal'))
     await flushPromises()
     expect(jest.getTimerCount()).toBe(0)
+})
+
+test('gives source jobs the tighter source deadline and a single attempt', async () => {
+    const fixture = makeFixture({
+        dependencies: { sourceRequestDeadlineMs: 80000, sourceQueueWaitTimeoutMs: 5000 },
+    })
+    const submitted = track(fixture.submit({ mode: 'source' }, { requestId: 'request-source' }))
+    await flushPromises()
+
+    expect(fixture.queue.add.mock.calls[0][1].deadlineAt).toBe(1000 + 80000)
+    expect(fixture.queue.add.mock.calls[0][2].attempts).toBe(1)
+
+    // Token jobs keep the general budget and their retry attempts.
+    const tokenFixture = makeFixture()
+    const tokenSubmitted = track(tokenFixture.submit({ mode: 'turnstile-min' }, { requestId: 'request-token' }))
+    await flushPromises()
+    expect(tokenFixture.queue.add.mock.calls[0][1].deadlineAt).toBe(1000 + 175000)
+    expect(tokenFixture.queue.add.mock.calls[0][2].attempts).toBe(2)
+
+    tokenFixture.job.waitUntilFinished.mockResolvedValue({ code: 200 })
+    await jest.advanceTimersByTimeAsync(0)
+    await tokenSubmitted.completion
+    fixture.job.waitUntilFinished.mockResolvedValue({ code: 200 })
+    await jest.advanceTimersByTimeAsync(175000)
+    await submitted.completion
 })
