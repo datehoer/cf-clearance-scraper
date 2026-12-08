@@ -9,17 +9,35 @@ function integer(env, name, fallback, { min = 1, max = Number.MAX_SAFE_INTEGER }
     return value
 }
 
+function boolean(env, name, fallback) {
+    const raw = env[name]
+    if (raw === undefined || String(raw).trim() === '') return fallback
+    const value = String(raw).trim().toLowerCase()
+    if (['1', 'true', 'yes', 'on'].includes(value)) return true
+    if (['0', 'false', 'no', 'off'].includes(value)) return false
+    throw new Error(`${name} must be a boolean`)
+}
+
 function loadConfig(env = process.env) {
     for (const name of LEGACY_ENV_NAMES) {
         if (Object.prototype.hasOwnProperty.call(env, name)) {
             throw new Error(`Unsupported legacy environment variable: ${name}`)
         }
     }
-    if (!env.REDIS_HOST) throw new Error('REDIS_HOST is required')
+    // The distributed queue is opt-in: it needs REDIS_HOST. Without it the
+    // service runs a single process with in-process admission (no Redis, no
+    // cross-replica fairness). QUEUE_ENABLED forces either mode explicitly.
+    const queueEnabled = boolean(env, 'QUEUE_ENABLED', Boolean(env.REDIS_HOST))
+    if (queueEnabled && !env.REDIS_HOST) {
+        throw new Error('REDIS_HOST is required when QUEUE_ENABLED is true')
+    }
     const encodedEncryptionKey = env.QUEUE_ENCRYPTION_KEY || ''
-    const encryptionKey = Buffer.from(encodedEncryptionKey, 'base64')
-    if (encryptionKey.length !== 32 || encryptionKey.toString('base64') !== encodedEncryptionKey) {
-        throw new Error('QUEUE_ENCRYPTION_KEY must decode to 32 bytes')
+    let encryptionKey = null
+    if (queueEnabled) {
+        encryptionKey = Buffer.from(encodedEncryptionKey, 'base64')
+        if (encryptionKey.length !== 32 || encryptionKey.toString('base64') !== encodedEncryptionKey) {
+            throw new Error('QUEUE_ENCRYPTION_KEY must decode to 32 bytes')
+        }
     }
     const queueWaitMs = integer(env, 'QUEUE_WAIT_TIMEOUT_MS', 110000)
     const browserMs = integer(env, 'BROWSER_TIMEOUT_MS', 120000)
@@ -42,12 +60,13 @@ function loadConfig(env = process.env) {
         clientKey: env.CLIENT_KEY || null,
         authToken: env.AUTH_TOKEN || null,
         redis: {
-            host: env.REDIS_HOST,
+            host: queueEnabled ? env.REDIS_HOST : null,
             port: integer(env, 'REDIS_PORT', 6379, { max: 65535 }),
             db: integer(env, 'REDIS_DB', 5, { min: 0, max: 15 }),
             rejectPercent: integer(env, 'REDIS_MEMORY_REJECT_PERCENT', 85, { max: 100 }),
         },
         queue: {
+            enabled: queueEnabled,
             prefix: env.QUEUE_PREFIX || 'cfcs', name: queueName,
             workerConcurrency, sourceReservedSlots,
             vmWorkerConcurrency: integer(env, 'VM_WORKER_CONCURRENCY', 2),
@@ -63,6 +82,8 @@ function loadConfig(env = process.env) {
             compression: 'gzip',
         },
         browser: {
+            // In-process mode is bounded by BROWSER_LIMIT instead of worker slots.
+            limit: integer(env, 'BROWSER_LIMIT', 4, { max: 100 }),
             retryDelayMs: integer(env, 'BROWSER_RETRY_DELAY_MS', 3000),
             recycleMaxJobs: integer(env, 'BROWSER_RECYCLE_MAX_JOBS', 10),
             recycleHeapUsedBytes: integer(

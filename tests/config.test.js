@@ -42,6 +42,7 @@ test('loads approved defaults', () => {
         port: 3000,
         redis: { host: '127.0.0.1', port: 6379, db: 5, rejectPercent: 85 },
         queue: {
+            enabled: true,
             name: 'cf-clearance-scraper-v1', workerConcurrency: 6,
             vmWorkerConcurrency: 2, maxWaiting: 100,
         },
@@ -54,6 +55,7 @@ test('loads approved defaults', () => {
             sourceQueueWaitMs: 10000,
         },
         browser: {
+            limit: 4,
             retryDelayMs: 3000,
             recycleMaxJobs: 10,
             recycleHeapUsedBytes: 268435456,
@@ -73,6 +75,7 @@ test('loads the complete default configuration from the minimal environment', ()
             rejectPercent: 85,
         },
         queue: {
+            enabled: true,
             prefix: 'cfcs',
             name: 'cf-clearance-scraper-v1',
             workerConcurrency: 1,
@@ -97,6 +100,7 @@ test('loads the complete default configuration from the minimal environment', ()
             compression: 'gzip',
         },
         browser: {
+            limit: 4,
             retryDelayMs: 3000,
             recycleMaxJobs: 10,
             recycleHeapUsedBytes: 268435456,
@@ -108,15 +112,28 @@ test('loads the complete default configuration from the minimal environment', ()
 test('loads a custom positive browser retry delay', () => {
     expect(loadConfig(validEnv({ BROWSER_RETRY_DELAY_MS: '4500' })).browser)
         .toEqual({
+            limit: 4,
             retryDelayMs: 4500,
             recycleMaxJobs: 10,
             recycleHeapUsedBytes: 268435456,
         })
 })
 
-test('requires REDIS_HOST', () => {
-    expect(() => loadConfig(validEnv({ REDIS_HOST: undefined })))
-        .toThrow('REDIS_HOST is required')
+test('keeps the distributed queue opt-in through REDIS_HOST', () => {
+    // Without REDIS_HOST the service runs a single in-process runtime.
+    const local = loadConfig(validEnv({ REDIS_HOST: undefined, QUEUE_ENCRYPTION_KEY: undefined }))
+    expect(local.queue.enabled).toBe(false)
+    expect(local.redis.host).toBeNull()
+    expect(local.encryptionKey).toBeNull()
+
+    // The queue can also be forced, but then it needs its host.
+    expect(() => loadConfig(validEnv({ REDIS_HOST: undefined, QUEUE_ENABLED: 'true' })))
+        .toThrow('REDIS_HOST is required when QUEUE_ENABLED is true')
+    expect(loadConfig(validEnv({ QUEUE_ENABLED: 'false' })).queue.enabled).toBe(false)
+
+    // Enabling the queue still requires a key.
+    expect(() => loadConfig(validEnv({ QUEUE_ENCRYPTION_KEY: undefined })))
+        .toThrow('QUEUE_ENCRYPTION_KEY must decode to 32 bytes')
 })
 
 test.each(['browserLimit', 'timeOut', 'queueTimeout', 'authToken', 'clientKey'])(

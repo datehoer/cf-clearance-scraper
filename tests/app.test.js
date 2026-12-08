@@ -1594,3 +1594,48 @@ test.each(['lifecycle', 'runtime.start', 'app.create', 'listen', 'health.httpSta
         }
     },
 )
+
+test('bootstrap uses the single-process runtime when the queue is disabled', async () => {
+    const runtime = {
+        producer: { submit: jest.fn() },
+        start: jest.fn(async () => {}),
+        close: jest.fn(async () => {}),
+        isReady: jest.fn(() => true),
+        snapshot: jest.fn(() => ({ ready: true })),
+    }
+    const createQueueRuntime = jest.fn()
+    const createLocalRuntime = jest.fn(() => runtime)
+    const config = {
+        port: 4321,
+        clientKey: null,
+        authToken: null,
+        browser: { retryDelayMs: 1000 },
+        queue: { enabled: false },
+    }
+    const environment = {}
+
+    await main({
+        env: environment,
+        loadEnvironment: () => {},
+        loadConfig: () => config,
+        createQueueRuntime,
+        createLocalRuntime,
+        createApp: () => ({ name: 'app' }),
+        createHealthState: () => ({ snapshot: () => ({ ready: true }), setHttpStarted: () => {} }),
+        createRequestTracker: () => ({ begin: jest.fn(), waitForInflight: jest.fn() }),
+        createLogger: () => ({ info: jest.fn(), error: jest.fn() }),
+        createRequestMetrics: () => ({ contentType: 'text/plain', render: () => '' }),
+        listen: async () => ({ requestTimeout: 0, close: callback => callback?.() }),
+        installLifecycle: () => ({ isShuttingDown: () => false, shutdown: async () => {} }),
+        process: { env: environment, on: jest.fn(), exit: jest.fn() },
+    })
+
+    expect(createLocalRuntime).toHaveBeenCalledWith({
+        config,
+        browserRetryDelayMs: 1000,
+        logger: expect.any(Object),
+        metrics: expect.any(Object),
+    })
+    expect(createQueueRuntime).not.toHaveBeenCalled()
+    expect(runtime.start).toHaveBeenCalledTimes(1)
+})

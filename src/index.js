@@ -9,6 +9,7 @@ const {
     installLifecycle,
 } = require('./module/lifecycle')
 const { createRequestMetrics } = require('./module/requestMetrics')
+const { createLocalRuntime } = require('./queue/localRuntime')
 const { createQueueRuntime } = require('./queue/runtime')
 
 const REQUEST_TIMEOUT_MS = 185000
@@ -50,6 +51,7 @@ async function main(options = {}) {
     const loadEnvironment = options.loadEnvironment || (() => dotenv.config())
     const loadConfiguration = options.loadConfig || loadConfig
     const createRuntime = options.createQueueRuntime || createQueueRuntime
+    const createLocal = options.createLocalRuntime || createLocalRuntime
     const createApplication = options.createApp || createApp
     const createHealth = options.createHealthState || createHealthState
     const createTracker = options.createRequestTracker || createRequestTracker
@@ -121,12 +123,18 @@ async function main(options = {}) {
             })
         }
         if (requestTracker === null) requestTracker = createTracker()
-        runtime = createRuntime({
+        // One process without Redis: in-process admission bounded by
+        // BROWSER_LIMIT. The queue runtime is used whenever the queue is
+        // enabled (REDIS_HOST set, or QUEUE_ENABLED=true).
+        const runtimeOptions = {
             config,
             browserRetryDelayMs: config.browser?.retryDelayMs,
             logger,
             metrics,
-        })
+        }
+        runtime = config.queue?.enabled === false
+            ? createLocal(runtimeOptions)
+            : createRuntime(runtimeOptions)
         lifecycle = typeof installShutdown === 'function'
             ? await Promise.resolve(installShutdown({
                 process: processObject,

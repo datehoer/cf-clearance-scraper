@@ -32,7 +32,7 @@ flowchart LR
 
 Ingress and the Kubernetes Service distribute HTTP connections. The API Pod that receives a request removes request-only credentials, encrypts the payload with AES-256-GCM, and enqueues it in BullMQ. A Worker in any replica can run the browser job. The result is gzip-compressed, encrypted, stored in Redis, consumed once by the originating API Pod, and returned on the same synchronous HTTP connection. Sticky sessions and a separate asynchronous result API are not required.
 
-Redis is required. There is no in-process queue or local execution fallback, so every replica must use the same Redis DB, queue prefix, queue name, and encryption key. This is what lets Kubernetes distribute incoming HTTP requests across Pods without pinning work to the Pod that accepted the request.
+The distributed runtime is opt-in and requires Redis: when it is enabled, every replica must use the same Redis DB, queue prefix, queue name, and encryption key. This is what lets Kubernetes distribute incoming HTTP requests across Pods without pinning work to the Pod that accepted the request. See [Single-process mode](#single-process-mode-no-redis) for running without Redis.
 
 Execution has at-least-once semantics. A Worker crash can cause BullMQ to recover and execute a stalled job again, so callers must tolerate a failed in-flight HTTP request and retry when appropriate. Exactly-once execution is not guaranteed.
 
@@ -72,6 +72,28 @@ source queue has drained; older images cannot consume `QUEUE_NAME-source`.
 Queue separation does not shorten running browser work or expand the total
 capacity. Clients must allow more time than the server deadline: a 30-second
 caller still disconnects while waiting behind longer work.
+
+### Single-process mode (no Redis)
+
+Leave `REDIS_HOST` unset (or set `QUEUE_ENABLED=false`) to run one process with
+in-process admission. The HTTP layer, health probes, browser manager, native
+cfsolve/AWS-WAF engines and shutdown lifecycle are the same code paths; only the
+distributed queue is replaced:
+
+- browser work is limited by `BROWSER_LIMIT` and returns `429 QUEUE_FULL` when
+  saturated, exactly like queue admission;
+- `CFSOLVE_WORKER_CONCURRENCY` and `VM_WORKER_CONCURRENCY` keep their own slots,
+  so native jobs never wait for a browser;
+- there are no queue retries and no cross-replica fairness, and results never
+  leave the process, so a crash loses in-flight work;
+- `QUEUE_ENCRYPTION_KEY` is not required.
+
+To force the queue on while keeping a host variable unset is not possible: set
+`REDIS_HOST`. Setting `QUEUE_ENABLED=true` without `REDIS_HOST` fails fast.
+
+```bash
+CLIENT_KEY=replace_me BROWSER_LIMIT=4 node src/index.js
+```
 
 ## Local Development
 
@@ -369,11 +391,13 @@ The table below lists the project's supported runtime configuration variables. T
 | Variable | Default | Description |
 |---|---:|---|
 | `PORT` | `3000` | HTTP listen port |
-| `REDIS_HOST` | required | Redis host shared by every replica |
+| `QUEUE_ENABLED` | `true` when `REDIS_HOST` is set | Force the distributed runtime on or off |
+| `REDIS_HOST` | unset (single-process mode) | Redis host shared by every replica; enables the queue |
 | `REDIS_PORT` | `6379` | Redis port |
 | `REDIS_DB` | `5` | Redis logical database |
 | `QUEUE_PREFIX` | `cfcs` | BullMQ key prefix shared by every replica |
 | `QUEUE_NAME` | `cf-clearance-scraper-v1` | BullMQ queue name; must not contain `:` |
+| `BROWSER_LIMIT` | `4` | Concurrent browser jobs in single-process mode |
 | `WORKER_CONCURRENCY` | `1` | Concurrent browser jobs per Pod across both queues |
 | `SOURCE_RESERVED_SLOTS` | `1` (`0` at concurrency one) | Source reservation; remaining slots protect token/WAF work, and idle slots can be borrowed |
 | `VM_WORKER_CONCURRENCY` | `2` | Concurrent VM solver child processes per Pod, independently bounded from browser work |

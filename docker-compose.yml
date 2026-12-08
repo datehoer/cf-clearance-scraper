@@ -1,3 +1,8 @@
+# Single-process mode (no Redis): remove the `redis` service, drop the
+# depends_on/redis environment entries, and unset REDIS_HOST. Browser work is
+# then bounded by BROWSER_LIMIT and no queue encryption key is needed. See the
+# "Single-process mode (no Redis)" section in README.md.
+
 services:
   redis:
     image: redis:6.2-alpine
