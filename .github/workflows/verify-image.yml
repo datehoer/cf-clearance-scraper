@@ -79,12 +79,14 @@ jobs:
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           unset GHCR_TOKEN
           docker tag cf-clearance-scraper:ci "$tag"
-          docker push "$tag"
-          # Record the registry manifest digest, never the local config ID.
-          ref=$(docker image inspect "$tag" --format '{{range .RepoDigests}}{{println .}}{{end}}' |
-            awk -v prefix="$image@" 'index($0,prefix)==1 { print }')
-          digest=${ref#*@sha256:}
-          [[ "$digest" =~ ^[a-f0-9]{64}$ && "$ref" == "$image@sha256:$digest" ]]
+          # Only the tested platform is deployed. Avoid an extra index and attestation manifests.
+          docker push --platform linux/amd64 "$tag" | tee "$RUNNER_TEMP/push.log"
+          # A local RepoDigest may still refer to the build's multi-manifest index.
+          digest=$(sed -nE 's/^.*digest: sha256:([a-f0-9]{64}) size: [0-9]+.*$/\1/p' "$RUNNER_TEMP/push.log")
+          [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+          ref="$image@sha256:$digest"
+          docker buildx imagetools inspect "$ref" --raw > "$RUNNER_TEMP/manifest.json"
+          jq -e '.schemaVersion == 2 and .config.digest and (.layers | length > 0)' "$RUNNER_TEMP/manifest.json" >/dev/null
           printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
           printf '%s\n%s\n' "$GITHUB_SHA" "$ref" > "$RUNNER_TEMP/release.txt"
           printf 'Tested image `%s` for `%s`\n' "$ref" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
