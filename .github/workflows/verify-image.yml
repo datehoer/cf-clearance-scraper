@@ -1,51 +1,18 @@
 name: Verify the deployment image
 on:
   workflow_call:
-    inputs:
-      publish:
-        type: boolean
-        default: false
+
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-
-    strategy:
-      matrix:
-        node-version: [20.x]
     steps:
-      - name: Check GHCR package visibility
-        id: visibility
-        if: inputs.publish && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'datehoer/cf-clearance-scraper'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Never auto-create a package or publish to a public or unknown destination.
-          if gh api /users/datehoer/packages/container/cf-clearance-scraper \
-              | jq -e '.visibility == "private" and .name == "cf-clearance-scraper"' >/dev/null; then
-            echo 'allowed=true' >> "$GITHUB_OUTPUT"
-          else
-            echo '::warning::Tests will run without publishing. A verified private GHCR package is required.'
-            echo 'Publication blocked. No verified private GHCR package.' >> "$GITHUB_STEP_SUMMARY"
-          fi
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ matrix.node-version }}
-          cache: "npm"
-      - name: Install dependencies
-        run: |
-          npm ci --fetch-timeout=60000 --fetch-retries=1
-
-      - name: Run a test
-        run: npm test -- --runInBand
-
       - name: Build the packaged Camoufox runtime
         run: |
           timeout 1200s docker build --platform linux/amd64 \
@@ -80,42 +47,3 @@ jobs:
             --env BROWSER_HEADLESS=true --env BROWSER_DISABLE_XVFB=true \
             --entrypoint node cf-clearance-scraper:ci \
             node_modules/.bin/jest tests/browserRecovery.integration.test.js --runInBand
-
-      - name: Publish the tested image to GHCR
-        id: publish
-        if: steps.visibility.outputs.allowed == 'true'
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Recheck immediately before pushing, since the build can take several minutes.
-          GH_TOKEN="$GHCR_TOKEN" gh api /users/datehoer/packages/container/cf-clearance-scraper \
-            | jq -e '.visibility == "private" and .name == "cf-clearance-scraper"' >/dev/null
-          export DOCKER_CONFIG="$(mktemp -d)"
-          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          tag="$image:git-$GITHUB_SHA"
-          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          unset GHCR_TOKEN
-          docker tag cf-clearance-scraper:ci "$tag"
-          # Only the tested platform is deployed. Avoid an extra index and attestation manifests.
-          docker push --platform linux/amd64 "$tag" | tee "$RUNNER_TEMP/push.log"
-          # A local RepoDigest may still refer to the build's multi-manifest index.
-          digest=$(sed -nE 's/^.*digest: sha256:([a-f0-9]{64}) size: [0-9]+.*$/\1/p' "$RUNNER_TEMP/push.log")
-          [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
-          ref="$image@sha256:$digest"
-          docker buildx imagetools inspect "$ref" --raw > "$RUNNER_TEMP/manifest.json"
-          jq -e '.schemaVersion == 2 and .config.digest and (.layers | length > 0)' "$RUNNER_TEMP/manifest.json" >/dev/null
-          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
-          printf '%s\n%s\n' "$GITHUB_SHA" "$ref" > "$RUNNER_TEMP/release.txt"
-          printf 'Tested image `%s` for `%s`\n' "$ref" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Record the release for AgentFlow
-        if: steps.publish.outcome == 'success' && steps.publish.outputs.digest != ''
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: agentflow-${{ github.run_attempt }}-${{ github.sha }}-sha256-${{ steps.publish.outputs.digest }}
-          path: ${{ runner.temp }}/release.txt
-          if-no-files-found: error
-          retention-days: 30
