@@ -186,6 +186,27 @@ function observeLateAcquisition(creationOutcome, primaryError, cleanupOptions) {
     })
 }
 
+const PROXY_SCHEMES = new Set(['http', 'https', 'socks5'])
+
+// Playwright takes the proxy transport in the server URL. Firefox supports
+// http://, https:// and socks5://, but not SOCKS5 credentials -- it throws
+// "Browser does not support socks5 proxy authentication" from newContext.
+function proxyOptions(proxy) {
+    if (!proxy) return undefined
+    const scheme = proxy.scheme || 'http'
+    if (!PROXY_SCHEMES.has(scheme)) {
+        throw serviceError('Unsupported proxy scheme', 400, false)
+    }
+    if (scheme === 'socks5' && (proxy.username || proxy.password)) {
+        throw serviceError('SOCKS5 proxy authentication is not supported', 400, false)
+    }
+    return {
+        server: `${scheme}://${proxy.host}:${proxy.port}`,
+        username: proxy.username,
+        password: proxy.password,
+    }
+}
+
 async function withBrowserContext({
     browser,
     proxy,
@@ -196,6 +217,7 @@ async function withBrowserContext({
     onCleanupTimeout,
     onOperationDetached,
 }, operation) {
+    const contextProxy = proxyOptions(proxy)
     const control = createLifecycleControl(signal, timeoutMs)
     const cleanupOptions = { cleanupTimeoutMs, metrics, onCleanupTimeout }
 
@@ -203,11 +225,7 @@ async function withBrowserContext({
         if (control.error) throw control.error
 
         const creationOutcome = callAsOutcome(() => browser.newContext({
-            proxy: proxy ? {
-                server: `http://${proxy.host}:${proxy.port}`,
-                username: proxy.username,
-                password: proxy.password,
-            } : undefined,
+            proxy: contextProxy,
         }))
         const acquisition = await Promise.race([creationOutcome, control.outcome])
 

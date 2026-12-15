@@ -167,7 +167,7 @@ function createCfsolveSource({
         // cache. Hash the egress credentials instead of keeping them as map keys.
         const proxy = data.proxy
         const key = createHash('sha256').update(JSON.stringify([new URL(data.url).origin, profile,
-            proxy?.host, proxy?.port, proxy?.username, proxy?.password])).digest('hex')
+            proxy?.scheme, proxy?.host, proxy?.port, proxy?.username, proxy?.password])).digest('hex')
         const observe = event => { try { metrics?.observeCfsolveSessionCache?.(event) } catch {} }
         let outcome = 'failure'
         let status

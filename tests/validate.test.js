@@ -21,6 +21,55 @@ test.each(['source', 'turnstile-max', 'waf-session'])('rejects an ignored action
     expect(validate({ url: 'https://portal.example/', mode, action: 'portal' })).not.toBe(true)
 })
 
+test.each(['http', 'https', 'socks5'])('accepts the %s proxy scheme on the browser engine', scheme => {
+    expect(validate({
+        url: 'https://portal.example/', mode: 'source',
+        proxy: { host: 'proxy.test', port: 8080, scheme },
+    })).toBe(true)
+})
+
+test('treats a proxy without a scheme as HTTP', () => {
+    expect(validate({
+        url: 'https://portal.example/', mode: 'source',
+        proxy: { host: 'proxy.test', port: 8080 },
+    })).toBe(true)
+})
+
+test('rejects an unknown proxy scheme', () => {
+    expect(validate({
+        url: 'https://portal.example/', mode: 'source',
+        proxy: { host: 'proxy.test', port: 8080, scheme: 'socks7' },
+    })).not.toBe(true)
+})
+
+test('rejects SOCKS5 proxy credentials that Firefox cannot use', () => {
+    expect(validate({
+        url: 'https://portal.example/', mode: 'source',
+        proxy: { host: 'proxy.test', port: 6666, scheme: 'socks5', username: 'user', password: 'pass' },
+    })).not.toBe(true)
+})
+
+test('keeps HTTP proxy credentials valid', () => {
+    expect(validate({
+        url: 'https://portal.example/', mode: 'source',
+        proxy: { host: 'proxy.test', port: 6666, scheme: 'http', username: 'user', password: 'pass' },
+    })).toBe(true)
+})
+
+test('rejects a non-HTTP proxy scheme for the cfsolve engine', () => {
+    expect(validate({
+        url: 'https://portal.example/', mode: 'source', engine: 'cfsolve',
+        proxy: { host: 'proxy.test', port: 6666, scheme: 'socks5' },
+    })).not.toBe(true)
+})
+
+test('accepts an HTTP proxy scheme for the cfsolve engine', () => {
+    expect(validate({
+        url: 'https://portal.example/', mode: 'source', engine: 'cfsolve',
+        proxy: { host: 'proxy.test', port: 8080, scheme: 'http' },
+    })).toBe(true)
+})
+
 function createFixture({ authToken = 'auth-secret' } = {}) {
     const producer = {
         submit: jest.fn().mockResolvedValue({ source: '<html>', code: 200 }),

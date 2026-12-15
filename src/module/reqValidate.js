@@ -21,7 +21,9 @@ const schema = {
                 "host": { "type": "string" },
                 "port": { "type": "integer" },
                 "username": { "type": "string" },
-                "password": { "type": "string" }
+                "password": { "type": "string" },
+                // Transport used to reach the proxy. Omitted means "http".
+                "scheme": { "type": "string", "enum": ["http", "https", "socks5"] }
             },
             "additionalProperties": false
         },
@@ -83,7 +85,36 @@ const schema = {
                         "required": ["host", "port"],
                         "properties": {
                             "host": { "type": "string", "minLength": 1 },
-                            "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+                            "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                            // The native runner only speaks HTTP CONNECT proxying.
+                            "scheme": { "const": "http" }
+                        }
+                    }
+                }
+            }
+        },
+        {
+            // Playwright's Firefox build rejects SOCKS5 credentials when the
+            // context is created ("Browser does not support socks5 proxy
+            // authentication"). Refuse it here so a bad request fails fast
+            // instead of burning a queue slot and a browser attempt.
+            "if": {
+                "required": ["proxy"],
+                "properties": {
+                    "proxy": {
+                        "required": ["scheme"],
+                        "properties": { "scheme": { "const": "socks5" } }
+                    }
+                }
+            },
+            "then": {
+                "properties": {
+                    "proxy": {
+                        "not": {
+                            "anyOf": [
+                                { "required": ["username"] },
+                                { "required": ["password"] }
+                            ]
                         }
                     }
                 }

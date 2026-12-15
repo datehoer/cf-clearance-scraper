@@ -94,6 +94,44 @@ test('passes the created context to the operation and closes it once on success'
     expect(context.close).toHaveBeenCalledTimes(1)
 })
 
+test('builds the proxy server URL from the requested scheme', async () => {
+    for (const [scheme, expected] of [
+        [undefined, 'http://proxy.example:8080'],
+        ['http', 'http://proxy.example:8080'],
+        ['https', 'https://proxy.example:8080'],
+        ['socks5', 'socks5://proxy.example:8080'],
+    ]) {
+        const context = { close: jest.fn().mockResolvedValue() }
+        const browser = fakeBrowser(context)
+
+        await withBrowserContext({
+            browser,
+            proxy: { host: 'proxy.example', port: 8080, ...(scheme ? { scheme } : {}) },
+            timeoutMs: 1000,
+        }, jest.fn().mockResolvedValue('result'))
+
+        expect(browser.newContext).toHaveBeenCalledWith({
+            proxy: { server: expected, username: undefined, password: undefined },
+        })
+    }
+})
+
+test('refuses SOCKS5 proxy credentials before creating a context', async () => {
+    const browser = fakeBrowser({ close: jest.fn() })
+    const operation = jest.fn()
+
+    await expect(withBrowserContext({
+        browser,
+        proxy: { host: 'proxy.example', port: 6666, scheme: 'socks5', username: 'user', password: 'pass' },
+        timeoutMs: 1000,
+    }, operation)).rejects.toMatchObject({
+        code: 'SOCKS5 proxy authentication is not supported', statusCode: 400,
+    })
+
+    expect(browser.newContext).not.toHaveBeenCalled()
+    expect(operation).not.toHaveBeenCalled()
+})
+
 test('closes the context once when the operation fails', async () => {
     const context = { close: jest.fn().mockResolvedValue() }
     const operationError = new Error('operation failed')

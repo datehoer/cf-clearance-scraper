@@ -527,7 +527,7 @@ Configure `CAMOUFOX_PYTHON`, `CAMOUFOX_EXECUTABLE`, `BROWSER_HEADLESS`, and `BRO
 the local browser. Fixtures cover normal/error responses, redirects, challenge
 navigation, timeout, cancellation, and return of page/context counts to baseline.
 
-The optional `proxy` object accepts `host`, `port`, `username`, and `password`. When `CLIENT_KEY` is configured, lookup order is `x-client-key`, `x-api-key`, body `clientKey`, then query `clientKey`; the header is recommended. `AUTH_TOKEN`, when configured, is matched only against body `authToken`. Request-only credentials are removed before the encrypted payload is queued.
+The optional `proxy` object accepts `host`, `port`, `username`, `password`, and `scheme`. `scheme` selects the transport used to reach the proxy and accepts `http` (the default when omitted), `https`, and `socks5`. Firefox cannot authenticate to a SOCKS5 proxy, so `scheme: "socks5"` combined with `username` or `password` is rejected with HTTP 400 before queue admission rather than failing a job at context creation. The `cfsolve` engine speaks only HTTP CONNECT and therefore requires `scheme` to be `http` or omitted. When `CLIENT_KEY` is configured, lookup order is `x-client-key`, `x-api-key`, body `clientKey`, then query `clientKey`; the header is recommended. `AUTH_TOKEN`, when configured, is matched only against body `authToken`. Request-only credentials are removed before the encrypted payload is queued.
 
 `engine: "browser"` uses Camoufox Firefox. `engine: "vm"` solves AWS WAF's JavaScript challenge in a one-request child process with a 96 MiB V8 heap and a 60-second hard deadline; it does not acquire a Camoufox Firefox context. The VM engine currently uses a direct connection and rejects `proxy` instead of silently ignoring it.
 The VM engine accepts both inline challenge inputs and SDK `/inputs?client=browser` responses, including first-round challenges without an HMAC. It forwards the page's JSON `gokuProps` to verification and validates challenge inputs again on subsequent rounds.
@@ -575,9 +575,10 @@ The native engine fetches HTTP HTML and does not execute the target website's
 business JavaScript. Browser-backed requests keep their existing behavior. This
 native worker keeps a bounded, in-memory `cf_clearance` cache. Entries are
 isolated by HTTPS origin, profile and complete proxy route (including proxy
-credentials), capped at 128 entries and the earlier of cookie expiry or five
-minutes. Cache hits do not renew that lifetime. Cookies stay inside the worker;
-business/login cookies and HTML are not cached or returned as session metadata.
+scheme and credentials), capped at 128 entries and the earlier of cookie expiry
+or five minutes. Cache hits do not renew that lifetime. Cookies stay inside the
+worker; business/login cookies and HTML are not cached or returned as session
+metadata.
 Workers do not share tokens through Redis or across Pods, so a token does not
 move to another worker's egress.
 

@@ -71,6 +71,13 @@ test('proxy credentials identify separate egress sessions', async () => {
     expect(input.cookie).toBeUndefined()
 })
 
+test('proxy scheme identifies a separate egress session', async () => {
+    const f = fixture(); const proxy = { host: 'proxy.test', port: 8080 }
+    const p1 = f.endpoint({ url, proxy: { ...proxy, scheme: 'http' } }); f.reply(0, { session: f.session() }); await p1
+    const p2 = f.endpoint({ url, proxy: { ...proxy, scheme: 'https' } }); const input = f.children[1].input(); f.reply(1); await p2
+    expect(input.cookie).toBeUndefined()
+})
+
 test('expires entries at their native cookie expiry', async () => {
     const f = fixture(); await warm(f); f.advance(5000)
     const p = f.endpoint({ url }); const input = f.children[1].input(); f.reply(1); await p
