@@ -14,6 +14,23 @@ jobs:
       matrix:
         node-version: [20.x]
     steps:
+      - name: Check GHCR package visibility
+        id: visibility
+        if: inputs.publish && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'datehoer/cf-clearance-scraper'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Never auto-create a package or publish to a public or unknown destination.
+          if gh api /users/datehoer/packages/container/cf-clearance-scraper \
+              | jq -e '.visibility == "private" and .name == "cf-clearance-scraper"' >/dev/null; then
+            echo 'allowed=true' >> "$GITHUB_OUTPUT"
+          else
+            echo '::warning::Tests will run without publishing. A verified private GHCR package is required.'
+            echo 'Publication blocked. No verified private GHCR package.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -66,12 +83,15 @@ jobs:
 
       - name: Publish the tested image to GHCR
         id: publish
-        if: inputs.publish && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'datehoer/cf-clearance-scraper'
+        if: steps.visibility.outputs.allowed == 'true'
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
+          # Recheck immediately before pushing, since the build can take several minutes.
+          GH_TOKEN="$GHCR_TOKEN" gh api /users/datehoer/packages/container/cf-clearance-scraper \
+            | jq -e '.visibility == "private" and .name == "cf-clearance-scraper"' >/dev/null
           export DOCKER_CONFIG="$(mktemp -d)"
           trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
